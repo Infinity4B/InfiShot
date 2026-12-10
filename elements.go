@@ -33,24 +33,19 @@ var clusterGaps = []int{1, 4}
 func detectElements(img *image.RGBA, scale float32) []rect {
 	w, h, edge := edgeCells(img, scale)
 	var els []rect
-	add := func(x0, y0, x1, y1 int) {
-		if x1-x0+1 >= minElement && y1-y0+1 >= minElement {
-			els = append(els, rect{float32(x0), float32(y0), float32(x1 - x0 + 1), float32(y1 - y0 + 1)})
-		}
-	}
-	addArea := func(x0, y0, x1, y1 int) {
-		if x1-x0+1 >= minArea && y1-y0+1 >= minArea {
+	add := func(x0, y0, x1, y1, minSide int) {
+		if x1-x0+1 >= minSide && y1-y0+1 >= minSide {
 			els = append(els, rect{float32(x0), float32(y0), float32(x1 - x0 + 1), float32(y1 - y0 + 1)})
 		}
 	}
 	// Areas of one color take in the edge cells around them, where the
 	// colors change: the area's border is in them.
 	components(w, h, edge, false, nil, false, func(x0, y0, x1, y1 int) {
-		addArea(max(0, x0-1), max(0, y0-1), min(w-1, x1+1), min(h-1, y1+1))
+		add(max(0, x0-1), max(0, y0-1), min(w-1, x1+1), min(h-1, y1+1), minArea)
 	})
 	for _, gap := range clusterGaps {
 		joined := dilate(edge, w, h, gap)
-		components(w, h, joined, true, edge, true, add)
+		components(w, h, joined, true, edge, true, func(x0, y0, x1, y1 int) { add(x0, y0, x1, y1, minElement) })
 	}
 	return els
 }

@@ -238,11 +238,11 @@ func TestMosaicCells(t *testing.T) {
 		}
 	}
 	m := &mosaics{img: img, scale: 2}
-	_, r := m.at(5) // cells of 10 pixels
+	_, _, r := m.region(5, rect{W: 15, H: 5}, 0, 0) // cells of 10 pixels
 	if r != (ui.Rect{W: 15, H: 5}) {
 		t.Fatalf("covers %v", r)
 	}
-	_, r = m.at(4) // 8 pixels: 4 × 2 cells, past the image
+	_, _, r = m.region(4, rect{W: 15, H: 5}, 0, 0) // 8 pixels: 4 × 2 cells, past the image
 	if r != (ui.Rect{W: 16, H: 8}) {
 		t.Fatalf("covers %v", r)
 	}
