@@ -87,49 +87,72 @@ func textSpan(text string, size float32, c ui.Color) ui.Span {
 type mosaics struct {
 	img   *image.RGBA
 	scale float32 // pixels of img per DIP
-	cells map[float32]*ui.Bitmap
+	cells map[float32]mosaicTile
 }
 
-// at returns the screenshot in cells of size DIPs, with the rectangle it
-// covers in DIPs, a little larger than the screenshot where its last
-// cells reach past it.
-func (m *mosaics) at(size float32) (*ui.Bitmap, ui.Rect) {
-	n := max(1, int(math.Round(float64(size*m.scale)))) // a cell's pixels
+// Keep full bitmap coordinates so fractional DIP scales and ImageRegion's
+// sampling stay identical. Only the cells a mark can actually show need
+// averaging. Keep the old bitmap immutable (earlier draw calls can still
+// reference it), and grow the prepared area geometrically during a drag.
+type mosaicTile struct {
+	ready image.Rectangle
+	bmp   *ui.Bitmap
+}
+
+func (m *mosaics) region(size float32, r rect) (*ui.Bitmap, ui.Rect, ui.Rect) {
+	n := max(1, int(math.Round(float64(size*m.scale))))
 	b := m.img.Bounds()
 	w, h := (b.Dx()+n-1)/n, (b.Dy()+n-1)/n
-	r := ui.Rect{W: float32(w*n) / m.scale, H: float32(h*n) / m.scale}
-	if bmp, ok := m.cells[size]; ok {
-		return bmp, r
+	if w == 0 || h == 0 {
+		return nil, ui.Rect{}, ui.Rect{}
 	}
-	small := image.NewRGBA(image.Rect(0, 0, w, h))
-	for cy := range h {
-		for cx := range w {
-			var sum [4]int
-			k := 0
-			for y := cy * n; y < min((cy+1)*n, b.Dy()); y++ {
-				i := y*m.img.Stride + cx*n*4
-				for x := cx * n; x < min((cx+1)*n, b.Dx()); x++ {
-					px := m.img.Pix[i : i+4 : i+4]
-					sum[0] += int(px[0])
-					sum[1] += int(px[1])
-					sum[2] += int(px[2])
-					sum[3] += int(px[3])
-					k++
-					i += 4
+	cw, ch := float32(w*n)/m.scale/float32(w), float32(h*n)/m.scale/float32(h)
+	all := image.Rect(0, 0, w, h)
+	area := image.Rectangle{
+		Min: image.Pt(int(math.Floor(float64(r.X/cw))), int(math.Floor(float64(r.Y/ch)))),
+		Max: image.Pt(int(math.Ceil(float64(r.right()/cw))), int(math.Ceil(float64(r.bottom()/ch)))),
+	}.Intersect(all)
+	if area.Empty() {
+		return nil, ui.Rect{}, ui.Rect{}
+	}
+	tile := m.cells[size]
+	if !area.Inset(-1).Intersect(all).In(tile.ready) {
+		// Preserve every already cached cell, and avoid rebuilding for
+		// each additional cell when a handle moves across the image.
+		pad := max(2, max(tile.ready.Dx(), tile.ready.Dy())/2)
+		ready := area.Union(tile.ready).Inset(-pad).Intersect(all)
+		small := image.NewRGBA(all)
+		for cy := ready.Min.Y; cy < ready.Max.Y; cy++ {
+			y0, y1 := cy*n, min((cy+1)*n, b.Dy())
+			for cx := ready.Min.X; cx < ready.Max.X; cx++ {
+				x0, x1 := cx*n, min((cx+1)*n, b.Dx())
+				var sum [4]int
+				for y := y0; y < y1; y++ {
+					row := m.img.Pix[y*m.img.Stride+x0*4 : y*m.img.Stride+x1*4]
+					for len(row) >= 4 {
+						sum[0] += int(row[0])
+						sum[1] += int(row[1])
+						sum[2] += int(row[2])
+						sum[3] += int(row[3])
+						row = row[4:]
+					}
+				}
+				k := (x1 - x0) * (y1 - y0)
+				j := cy*small.Stride + cx*4
+				for c := range sum {
+					small.Pix[j+c] = uint8(sum[c] / k)
 				}
 			}
-			j := cy*small.Stride + cx*4
-			for c := range 4 {
-				small.Pix[j+c] = uint8(sum[c] / k)
-			}
 		}
+		tile = mosaicTile{ready, ui.NewBitmap(small).Pixelated()}
+		if m.cells == nil {
+			m.cells = make(map[float32]mosaicTile)
+		}
+		m.cells[size] = tile
 	}
-	bmp := ui.NewBitmap(small).Pixelated()
-	if m.cells == nil {
-		m.cells = map[float32]*ui.Bitmap{}
-	}
-	m.cells[size] = bmp
-	return bmp, r
+	src := ui.Rect{X: float32(area.Min.X), Y: float32(area.Min.Y), W: float32(area.Dx()), H: float32(area.Dy())}
+	dst := ui.Rect{X: src.X * cw, Y: src.Y * ch, W: src.W * cw, H: src.H * ch}
+	return tile.bmp, src, dst
 }
 
 // drawShape draws s, moved by (dx, dy): in the overlay at (0, 0), and in
@@ -173,20 +196,12 @@ func drawShape(p *ui.Painter, s *shape, dx, dy float32, m *mosaics) {
 
 	case toolMosaic:
 		r := s.box()
-		bmp, full := m.at(s.size)
-		cols, rows := bmp.Size()
-		cw, ch := full.W/float32(cols), full.H/float32(rows) // a cell, in DIPs
-		// The cells the box reaches, which ImageRegion draws, as no part of
-		// the bitmap outside them.
-		x0 := max(0, int(math.Floor(float64(r.X/cw))))
-		y0 := max(0, int(math.Floor(float64(r.Y/ch))))
-		x1 := min(cols, int(math.Ceil(float64(r.right()/cw))))
-		y1 := min(rows, int(math.Ceil(float64(r.bottom()/ch))))
-		if x1 <= x0 || y1 <= y0 {
+		bmp, src, dst := m.region(s.size, r)
+		if bmp == nil {
 			return
 		}
-		src := ui.Rect{X: float32(x0), Y: float32(y0), W: float32(x1 - x0), H: float32(y1 - y0)}
-		dst := ui.Rect{X: float32(x0)*cw + dx, Y: float32(y0)*ch + dy, W: src.W * cw, H: src.H * ch}
+		dst.X += dx
+		dst.Y += dy
 		p.Clip(ui.Rect{X: r.X + dx, Y: r.Y + dy, W: r.W, H: r.H}, 0, func() {
 			p.ImageRegion(bmp, src, dst, ui.ImageOptions{})
 		})
