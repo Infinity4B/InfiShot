@@ -99,7 +99,7 @@ type mosaicTile struct {
 	bmp   *ui.Bitmap
 }
 
-func (m *mosaics) region(size float32, r rect) (*ui.Bitmap, ui.Rect, ui.Rect) {
+func (m *mosaics) region(size float32, r rect, dx, dy float32) (*ui.Bitmap, ui.Rect, ui.Rect) {
 	n := max(1, int(math.Round(float64(size*m.scale))))
 	b := m.img.Bounds()
 	w, h := (b.Dx()+n-1)/n, (b.Dy()+n-1)/n
@@ -151,7 +151,8 @@ func (m *mosaics) region(size float32, r rect) (*ui.Bitmap, ui.Rect, ui.Rect) {
 		m.cells[size] = tile
 	}
 	src := ui.Rect{X: float32(area.Min.X), Y: float32(area.Min.Y), W: float32(area.Dx()), H: float32(area.Dy())}
-	dst := ui.Rect{X: src.X * cw, Y: src.Y * ch, W: src.W * cw, H: src.H * ch}
+	// Match the original multiply-add order when translating the cell grid.
+	dst := ui.Rect{X: src.X*cw + dx, Y: src.Y*ch + dy, W: src.W * cw, H: src.H * ch}
 	return tile.bmp, src, dst
 }
 
@@ -196,12 +197,10 @@ func drawShape(p *ui.Painter, s *shape, dx, dy float32, m *mosaics) {
 
 	case toolMosaic:
 		r := s.box()
-		bmp, src, dst := m.region(s.size, r)
+		bmp, src, dst := m.region(s.size, r, dx, dy)
 		if bmp == nil {
 			return
 		}
-		dst.X += dx
-		dst.Y += dy
 		p.Clip(ui.Rect{X: r.X + dx, Y: r.Y + dy, W: r.W, H: r.H}, 0, func() {
 			p.ImageRegion(bmp, src, dst, ui.ImageOptions{})
 		})

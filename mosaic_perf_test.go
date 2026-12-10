@@ -201,7 +201,7 @@ func BenchmarkMosaicPrepareLabel(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		m := mosaics{img: img, scale: 2}
-		bmp, _, _ := m.region(10, r)
+		bmp, _, _ := m.region(10, r, 0, 0)
 		if bmp == nil {
 			b.Fatal("missing mosaic")
 		}
@@ -230,7 +230,7 @@ func BenchmarkMosaicDragPrepare(b *testing.B) {
 	for b.Loop() {
 		m := mosaics{img: img, scale: 2}
 		for _, r := range rects {
-			bmp, _, _ := m.region(10, r)
+			bmp, _, _ := m.region(10, r, 0, 0)
 			if bmp == nil {
 				b.Fatal("missing mosaic")
 			}
