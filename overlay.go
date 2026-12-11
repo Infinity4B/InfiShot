@@ -33,6 +33,7 @@ var (
 // picture of it taken a moment before, where the user selects an area.
 type overlay struct {
 	a       *app
+	session *captureSession
 	win     *mygo.Window
 	display mygo.Display
 	img     *image.RGBA
@@ -70,10 +71,11 @@ type overlay struct {
 	mosaic   mosaics
 }
 
-func newOverlay(a *app, d mygo.Display, img *image.RGBA, wins []capture.Window, ocrOnly bool) *overlay {
+func newOverlay(a *app, session *captureSession, d mygo.Display, img *image.RGBA, wins []capture.Window, ocrOnly bool) *overlay {
 	b := d.Bounds
 	o := &overlay{
 		a:       a,
+		session: session,
 		display: d,
 		img:     img,
 		bmp:     ui.NewBitmap(img).Pixelated(), // the magnifier shows pixels as squares
@@ -124,15 +126,16 @@ func newOverlay(a *app, d mygo.Display, img *image.RGBA, wins []capture.Window, 
 	// However it closes, the next capture must start a new overlay.
 	o.win.OnClosed(func() {
 		o.done = true
-		if a.overlay == o {
-			a.overlay = nil
-		}
+		session.windowClosed(o)
 	})
-	o.win.Focus()
 	if a.cfg.Snap {
 		go func() {
 			els := detectElements(img, o.scale)
-			o.win.Update(func() { o.setElements(els) })
+			o.win.Update(func() {
+				if !o.done {
+					o.setElements(els)
+				}
+			})
 		}()
 	}
 	return o
@@ -200,7 +203,7 @@ func (o *overlay) view(c *ui.Context) {
 			{0, ui.KeyEnter, actCopy}, {ui.Cmd, ui.KeyC, actCopy}, {ui.Cmd, ui.KeyS, actSave},
 			{ui.Cmd, ui.KeyT, actPin}, {ui.Cmd, ui.KeyO, actOCR},
 		} {
-			c.OnShortcut(s.mods, s.key, when(o.idle, func() { o.shortcut(s.act) }))
+			c.OnShortcut(s.mods, s.key, when(o.idle, func() { o.captureShortcut(s.act) }))
 		}
 		marking := func() bool { return o.has && o.idle() }
 		for _, t := range toolKeys {
@@ -396,6 +399,15 @@ func (o *overlay) cursor() ui.Cursor {
 }
 
 func (o *overlay) input(ev ui.InputEvent) bool {
+	if o.done {
+		return true
+	}
+	switch ev.Kind {
+	case ui.InputPointerMove, ui.InputPointerDown, ui.InputScroll:
+		if o.session != nil && !o.session.activate(o) {
+			return true
+		}
+	}
 	pt := ui.Point{X: ev.X, Y: ev.Y}
 	switch ev.Kind {
 	case ui.InputScroll:
@@ -496,8 +508,13 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 			o.has = o.sel.W >= 2 && o.sel.H >= 2
 		}
 		o.grab = handleNone
-		if o.has && o.ocrOnly {
-			o.finish(actOCR)
+		if o.has {
+			if o.session != nil && len(o.session.overlays) > 1 {
+				o.session.selectDisplay(o)
+			}
+			if o.ocrOnly {
+				o.finish(actOCR)
+			}
 		}
 		return true
 	}
@@ -586,6 +603,10 @@ func (o *overlay) nudge(dx, dy float32, grow bool) {
 
 func (o *overlay) paint(p *ui.Painter, r ui.Rect) {
 	p.Image(o.bmp, r, ui.FillBox)
+	if o.session != nil && o.session.active != o {
+		p.Fill(r, dimColor, 0)
+		return
+	}
 	sel, ok := o.current()
 	if !ok || sel.empty() {
 		p.Fill(r, dimColor, 0)
@@ -834,6 +855,23 @@ func (o *overlay) iconButton(c *ui.Context, key string, icon *ui.SVG, tip string
 	return b.Clicked() && !disabled
 }
 
+// A key arriving just before hover focus changes still targets the screen
+// under the pointer, unless the user already has a selection.
+func (o *overlay) captureShortcut(act action) {
+	if o.session != nil && len(o.session.overlays) > 1 {
+		s := o.session
+		if s.active != nil && !s.active.idle() {
+			return
+		}
+		s.focus(mygo.Screen.CursorScreenPoint())
+		if s.active == nil {
+			return
+		}
+		o = s.active
+	}
+	o.shortcut(act)
+}
+
 // shortcut finishes with the selection, or without one with the highlight.
 func (o *overlay) shortcut(act action) {
 	if !o.has {
@@ -874,9 +912,17 @@ func (o *overlay) cancel() {
 }
 
 func (o *overlay) close() {
-	o.win.Close()
-	if o.a.overlay == o {
-		o.a.overlay = nil
+	if o.session != nil {
+		o.session.close()
+		return
+	}
+	o.closeWindow()
+}
+
+func (o *overlay) closeWindow() {
+	o.done = true
+	if o.win != nil && !o.win.IsDestroyed() {
+		o.win.Close()
 	}
 }
 
