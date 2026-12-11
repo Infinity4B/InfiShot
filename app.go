@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"image"
@@ -23,14 +24,14 @@ import (
 // app holds InfiShot's state. Everything here runs on the main thread:
 // the tray's and the shortcuts' callbacks, and the windows' views.
 type app struct {
-	cfg     config
-	cfgPath string
-	tray    *mygo.Tray
-	overlay *overlay
-	pins    []*pin
-	ocrs    []*ocrWindow
-	failed  []string // shortcuts that could not be registered
-	welcome *welcome
+	cfg        config
+	cfgPath    string
+	tray       *mygo.Tray
+	screenshot *captureSession
+	pins       []*pin
+	ocrs       []*ocrWindow
+	failed     []string // shortcuts that could not be registered
+	welcome    *welcome
 	// saves tracks open save panels keyed by image, so repeated ⌘S on the same
 	// image focuses its panel while a different image opens its own panel.
 	// Open pins stay lowered whenever len(saves) > 0.
@@ -123,31 +124,37 @@ func (a *app) menu() *mygo.Menu {
 	})
 }
 
-// capture photographs the display under the pointer and opens the overlay
-// to select an area of it. With ocrOnly, the selection is recognized as
-// soon as it is made.
+// capture snapshots the available displays and starts one selection session.
 func (a *app) capture(ocrOnly bool) {
-	if a.overlay != nil && !a.overlay.win.IsDestroyed() {
-		a.overlay.win.Focus()
+	if a.screenshot != nil {
+		a.screenshot.focus(mygo.Screen.CursorScreenPoint())
 		return
 	}
 	if !a.mayCapture() {
 		return
 	}
-	d := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
-	b := d.Bounds
-	// Listed before the overlay covers them, though it leaves out this
-	// process's windows anyway.
+	// Get the windows and take all snapshots before any overlay is shown.
 	wins, err := capture.Windows()
 	if err != nil {
 		log.Printf("窗口列表: %v", err)
 	}
-	img, err := capture.Region(capture.Rect{X: b.X, Y: b.Y, W: b.Width, H: b.Height})
-	if err != nil {
+	shots, err := captureDisplays(mygo.Screen.Displays(), capture.Region)
+	if len(shots) == 0 {
+		if err == nil {
+			err = errors.New("没有可截图的显示器")
+		}
 		a.fail("截图失败", err)
 		return
 	}
-	a.overlay = newOverlay(a, d, img, wins, ocrOnly)
+	if err != nil {
+		log.Printf("部分显示器截图失败: %v", err)
+	}
+	s := &captureSession{app: a}
+	a.screenshot = s
+	for _, shot := range shots {
+		s.overlays = append(s.overlays, newOverlay(a, s, shot.display, shot.img, wins, ocrOnly))
+	}
+	s.focus(mygo.Screen.CursorScreenPoint())
 }
 
 // mayCapture reports whether the app may capture the screen, and otherwise
