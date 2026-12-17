@@ -185,7 +185,7 @@ func (p *pin) toolbarView(c *ui.Context) {
 				{"裁剪", iconPinCrop, p.enterCrop},
 				{"识别文字", iconOCR, func() { p.a.presentOCRWindow(p.img, p.win.Bounds(), nil) }},
 				{"复制图片", iconPinCopy, p.copyImage},
-				{"快速保存", iconSave, func() { p.a.use(actQuickSave, p.img, mygo.Rectangle{}) }},
+				{"快速保存", iconSave, p.quickSave},
 				{"顺时针旋转 (R)", iconPinRotate, p.rotate},
 				{"水平翻转 (F)", iconPinFlip, p.flip},
 				{"适应屏幕 (⌘9)", iconPinFit, p.fitToScreen},

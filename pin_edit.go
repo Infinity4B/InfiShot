@@ -56,8 +56,10 @@ func (p *pin) leaveEdit() {
 	p.mode = pinView
 	p.edit = pinEditor{}
 	p.hideToolbar()
-	p.win.Invalidate()
-	p.win.Focus()
+	if p.win != nil {
+		p.win.Invalidate()
+		p.win.Focus()
+	}
 }
 
 func (p *pin) applyEditedImage(img *image.RGBA) {
@@ -67,9 +69,7 @@ func (p *pin) applyEditedImage(img *image.RGBA) {
 	p.text, p.recognizing = nil, false
 	p.anchor, p.focus = caret{}, caret{}
 	p.stopGestures()
-	if p.a.cfg.PinSelectText {
-		p.recognizeText()
-	}
+	p.recognizeText()
 	p.win.Invalidate()
 }
 
@@ -143,11 +143,27 @@ func cropPin(img *image.RGBA, sel rect, b mygo.Rectangle) (*image.RGBA, mygo.Rec
 	return out, b
 }
 
+func (p *pin) invalidateToolbar() {
+	if p.bar != nil && p.bar.win != nil {
+		p.bar.win.Invalidate()
+	}
+}
+
+func (p *pin) commitEditText() {
+	p.edit.canvas.commitText()
+	p.invalidateToolbar()
+	if p.win != nil {
+		p.win.Invalidate()
+	}
+}
+
 func (p *pin) editView(c *ui.Context) {
 	e := &p.edit
 	a := &e.canvas
-	c.OnShortcut(0, ui.KeyEscape, p.leaveEdit)
-	if a.editing == nil {
+	if p.mode == pinAnnotate && a.editing != nil {
+		c.OnShortcut(0, ui.KeyEscape, p.commitEditText)
+	} else {
+		c.OnShortcut(0, ui.KeyEscape, p.leaveEdit)
 		c.OnShortcut(0, ui.KeyEnter, p.confirmEdit)
 	}
 	cursor := ui.CursorCrosshair
@@ -176,8 +192,7 @@ func (p *pin) editView(c *ui.Context) {
 			in.Background(s.color).Radius(s.size)
 		}
 		if in.Submitted() {
-			a.commitText()
-			p.bar.win.Invalidate()
+			p.commitEditText()
 		}
 	} else {
 		box.Focusable().AutoFocus().Focus()
@@ -189,7 +204,7 @@ func (p *pin) editInput(ev ui.InputEvent) bool {
 	if p.mode == pinAnnotate {
 		if e.canvas.HandleKey(ev) || e.canvas.HandlePointer(ev) {
 			if ev.Kind != ui.InputPointerMove {
-				p.bar.win.Invalidate()
+				p.invalidateToolbar()
 			}
 			return true
 		}
@@ -221,7 +236,7 @@ func (p *pin) editInput(ev ui.InputEvent) bool {
 		}
 		if ev.Kind == ui.InputPointerUp {
 			e.grab = handleNone
-			p.bar.win.Invalidate()
+			p.invalidateToolbar()
 		}
 	default:
 		return false

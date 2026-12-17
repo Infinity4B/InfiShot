@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -185,6 +186,56 @@ func TestPinEditInput(t *testing.T) {
 	v.Release(60, 40)
 	if len(p.edit.canvas.shapes) != 1 || p.edit.canvas.shapes[0].tool != toolRect || p.img != img {
 		t.Fatal("editor did not isolate R and drawing")
+	}
+}
+
+func TestPinEscapeCommitsTextBeforeLeavingEdit(t *testing.T) {
+	img := pinImage(240, 120)
+	p := &pin{mode: pinAnnotate, img: img, bmp: ui.NewBitmap(img), bar: &pinToolbar{}}
+	p.edit.canvas = newAnnotationCanvas(img, 2, rect{W: 120, H: 60})
+	a := &p.edit.canvas
+	a.tool = toolRect
+	a.HandlePointer(ui.InputEvent{Kind: ui.InputPointerDown, X: 5, Y: 5})
+	a.HandlePointer(ui.InputEvent{Kind: ui.InputPointerUp, X: 80, Y: 50})
+	first := a.shapes[0]
+	a.pick(toolText)
+	a.HandlePointer(ui.InputEvent{Kind: ui.InputPointerDown, X: 12, Y: 24})
+	v := ui.NewTester(p.view, 120, 60)
+	v.Type("note")
+	v.Key(0, ui.KeyEscape)
+	if p.mode != pinAnnotate || a.editing != nil || len(a.shapes) != 2 ||
+		a.shapes[0] != first || a.shapes[1].tool != toolText || a.shapes[1].text != "note" {
+		t.Fatalf("first Esc: mode=%d editing=%v shapes=%v", p.mode, a.editing, a.shapes)
+	}
+	v.Key(0, ui.KeyEscape)
+	if p.mode != pinView || p.img != img || len(a.shapes) != 0 {
+		t.Fatal("second Esc should cancel editing without replacing the image")
+	}
+}
+
+func TestPinSaveScale(t *testing.T) {
+	if got := (&pin{w: 200}).exportScale(); got != 1 {
+		t.Fatalf("nil image scale: got %v, want 1", got)
+	}
+	img := pinImage(400, 200)
+	for _, tc := range []struct{ width, want float64 }{
+		{200, 2}, {400, 1}, {0, 1}, {-1, 1}, {math.NaN(), 1}, {math.Inf(1), 1}, {math.SmallestNonzeroFloat64, 1},
+	} {
+		p := &pin{a: &app{}, img: img, w: tc.width, zoom: 0.5, bar: &pinToolbar{visible: true}}
+		var calls []action
+		p.a.useFn = func(act action, got *image.RGBA, _ mygo.Rectangle, _ bool, scale float64) {
+			calls = append(calls, act)
+			if got != img || scale != tc.want {
+				t.Errorf("action %v width %v: got scale %v, want %v", act, tc.width, scale, tc.want)
+			}
+		}
+		p.save()
+		v := ui.NewTester(p.toolbarView, 360, 40)
+		v.Move(180, 20)
+		v.ClickAt(180, 20)
+		if !slices.Equal(calls, []action{actSaveAs, actQuickSave}) {
+			t.Fatalf("save actions: %v", calls)
+		}
 	}
 }
 

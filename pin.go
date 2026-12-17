@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -98,9 +99,7 @@ func newPin(a *app, img *image.RGBA, at mygo.Rectangle) *pin {
 		a.removePin(p)
 	})
 	p.win.Focus()
-	if a.cfg.PinSelectText {
-		p.recognizeText()
-	}
+	p.recognizeText()
 	return p
 }
 
@@ -396,8 +395,12 @@ func (p *pin) cursor() ui.Cursor {
 // recognizeText finds the text in the image in the background, for the
 // pointer to select.
 func (p *pin) recognizeText() {
+	cfg := p.a.configSnapshot()
+	if !cfg.PinSelectText {
+		return
+	}
 	p.recognizing = true
-	img, langs, gen := p.img, p.a.cfg.OCRLanguages, p.ocrGen
+	img, langs, gen := p.img, slices.Clone(cfg.OCRLanguages), p.ocrGen
 	go func() {
 		data, err := encodePNG(img, png.BestSpeed)
 		var res ocr.Result
@@ -425,7 +428,21 @@ func (p *pin) finishRecognition(gen uint64, res ocr.Result, err error) {
 	}
 }
 
-func (p *pin) save() { p.a.use(actSave, p.img, mygo.Rectangle{}) }
+// Export uses the original logical width, independent of the current zoom.
+func (p *pin) exportScale() float64 {
+	if p.img == nil || p.w <= 0 {
+		return 1
+	}
+	scale := float64(p.img.Rect.Dx()) / p.w
+	if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return 1
+	}
+	return scale
+}
+
+func (p *pin) save() { p.a.useWith(actSave, p.img, mygo.Rectangle{}, false, p.exportScale()) }
+
+func (p *pin) quickSave() { p.a.useWith(actQuickSave, p.img, mygo.Rectangle{}, false, p.exportScale()) }
 
 func (p *pin) recognize() { p.a.use(actOCR, p.img, p.win.Bounds()) }
 
