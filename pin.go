@@ -7,10 +7,14 @@ import (
 	"image/png"
 	"log"
 	"math"
+	"os"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/image/draw"
 
 	"github.com/Infinity4B/infishot/internal/ocr"
 )
@@ -30,8 +34,16 @@ type pin struct {
 	hintUntil     time.Time // when the label goes
 	focused       bool
 
-	dragging      bool
-	dragFrom, at0 mygo.Point // the pointer and the window when a drag started
+	mode                   pinMode
+	edit                   pinEditor
+	bar                    *pinToolbar
+	hovered, hidden, ghost bool
+	clearSelAt             time.Time
+	ocrGen                 uint64
+	cmdDragPending         bool
+	cmdStart               ui.Point
+	dragging               bool
+	dragFrom, at0          mygo.Point // the pointer and the window when a drag started
 
 	// The text in the image, recognized in the background, to select
 	// with the pointer as in a document.
@@ -71,27 +83,44 @@ func newPin(a *app, img *image.RGBA, at mygo.Rectangle) *pin {
 	placeFreely(p.win)
 	// Keep newly created pins below any already-open save panel; the last
 	// panel's completion handler raises all open pins once it closes.
-	if a.saveOpen() {
-		lowerPin(p.win)
-	} else {
-		raisePin(p.win)
-	}
+	p.restoreLevel()
 	// Where it was taken from, even at (0, 0), which would center it.
 	p.win.SetBounds(at)
 	p.win.OnFocus(func() { p.focused = true; p.win.Invalidate() })
 	p.win.OnBlur(func() { p.focused = false; p.win.Invalidate() })
-	p.win.OnClosed(func() { a.removePin(p) })
+	p.win.OnMove(p.syncToolbar)
+	p.win.OnResize(p.syncToolbar)
+	p.win.OnClosed(func() {
+		p.ocrGen++
+		p.hideToolbar()
+		if p.bar != nil {
+			p.bar.win.Close()
+		}
+		a.removePin(p)
+	})
 	p.win.Focus()
-	if a.cfg.PinSelectText {
-		p.recognizeText()
-	}
+	p.recognizeText()
 	return p
 }
 
 func (p *pin) view(c *ui.Context) {
+	w, h := c.Size()
+	p.size = ui.Point{X: w, Y: h}
+	if p.mode != pinView {
+		p.editView(c)
+		return
+	}
+	c.OnShortcut(ui.Cmd, ui.KeyG, p.toggleGhost)
+	if p.ghost || p.hidden {
+		ui.Box(c).Size(w, h).Draw(p.paint)
+		return
+	}
+	c.OnShortcut(0, ui.KeyR, p.rotate)
+	c.OnShortcut(0, ui.KeyF, p.flip)
+	c.OnShortcut(ui.Cmd, ui.Key9, p.fitToScreen)
 	c.OnShortcut(0, ui.KeyEscape, func() {
 		if p.hasSelection() {
-			p.focus = p.anchor
+			p.clearSelection()
 		} else {
 			p.close()
 		}
@@ -105,13 +134,15 @@ func (p *pin) view(c *ui.Context) {
 	c.OnShortcut(ui.Cmd, ui.KeyEqual, func() { p.setZoom(p.zoom*1.25, -1, -1) })
 	c.OnShortcut(ui.Cmd, ui.KeyMinus, func() { p.setZoom(p.zoom/1.25, -1, -1) })
 
-	w, h := c.Size()
-	p.size = ui.Point{X: w, Y: h}
-	ui.Box(c).Absolute().Top(0).Left(0).Size(w, h).
+	box := ui.Box(c.Key("pin")).Absolute().Top(0).Left(0).Size(w, h).
 		Cursor(p.cursor()).
 		Draw(p.paint).
 		HandleInput(p.input).
 		ContextMenu(p.menu)
+	if hover := box.Hovered(); hover != p.hovered {
+		p.hovered = hover
+		p.updateHover()
+	}
 }
 
 func (p *pin) paint(pt *ui.Painter, r ui.Rect) {
@@ -138,6 +169,9 @@ func (p *pin) paint(pt *ui.Painter, r ui.Rect) {
 }
 
 func (p *pin) input(ev ui.InputEvent) bool {
+	if p.ghost || p.hidden || p.mode != pinView {
+		return false
+	}
 	switch ev.Kind {
 	case ui.InputPointerDown:
 		if ev.Button != 0 {
@@ -146,7 +180,12 @@ func (p *pin) input(ev ui.InputEvent) bool {
 		p.ptr = ui.Point{X: ev.X, Y: ev.Y}
 		x, y := p.frac(p.ptr)
 		onText := p.text.on(x, y)
+		p.clearSelection()
 		switch {
+		case !onText && ev.Mods&ui.Cmd != 0:
+			p.dragging, p.selecting = false, false
+			p.cmdDragPending, p.cmdStart = true, p.ptr
+			return true
 		case onText && ev.Clicks >= 2:
 			// A double click on text selects its line.
 			c := p.text.caretAt(x, y)
@@ -154,40 +193,43 @@ func (p *pin) input(ev ui.InputEvent) bool {
 			p.selecting = false
 			return true
 		case ev.Clicks >= 2:
-			p.close()
+			if shouldDoubleClickClose(time.Now(), p.clearSelAt, p.nearText(x, y)) {
+				p.close()
+			}
 			return true
 		case onText:
 			p.anchor = p.text.caretAt(x, y)
 			p.focus, p.selecting = p.anchor, true
 			return true
 		}
-		p.focus = p.anchor // a press beside the text lets go of the selection
-		// The window moves under the pointer, so follow the pointer on the
-		// screen rather than in the window.
-		p.dragging = true
-		p.dragFrom = mygo.Screen.CursorScreenPoint()
-		p.at0.X, p.at0.Y = p.win.Position()
+		p.beginMove()
 		return true
 	case ui.InputPointerMove:
 		p.ptr = ui.Point{X: ev.X, Y: ev.Y}
+		if p.cmdDragPending && ev.Button == 0 {
+			if distance(p.ptr, p.cmdStart) > 4 {
+				p.cmdDragPending = false
+				if err := p.dragPNG(); err != nil {
+					p.a.fail("拖出图片失败", err)
+				}
+			}
+			return true
+		}
 		if p.selecting && ev.Button == 0 {
 			p.focus = p.text.caretAt(p.frac(p.ptr))
 			return true
 		}
 		if p.dragging && ev.Button == 0 {
-			cur := mygo.Screen.CursorScreenPoint()
-			p.win.SetPosition(p.at0.X+cur.X-p.dragFrom.X, p.at0.Y+cur.Y-p.dragFrom.Y)
+			p.move(ev.Mods)
 		}
 		return true
 	case ui.InputPointerUp:
+		p.cmdDragPending = false
 		if p.selecting {
 			p.selecting = false
 			return ev.Button == 0
 		}
-		if ev.Canceled && p.dragging {
-			p.win.SetPosition(p.at0.X, p.at0.Y)
-		}
-		p.dragging = false
+		p.endMove(ev.Canceled)
 		return ev.Button == 0
 	case ui.InputScroll:
 		dy := float64(ev.DY)
@@ -236,6 +278,24 @@ func (p *pin) menu(m *ui.Menu) {
 		p.recognize()
 	}
 	m.Separator()
+	if m.Item("标注").Chosen() {
+		p.enterAnnotate()
+	}
+	if m.Item("裁剪").Chosen() {
+		p.enterCrop()
+	}
+	if m.Item("顺时针旋转 90°").Shortcut(0, ui.KeyR).Chosen() {
+		p.rotate()
+	}
+	if m.Item("水平翻转").Shortcut(0, ui.KeyF).Chosen() {
+		p.flip()
+	}
+	if m.Item("适应屏幕").Shortcut(ui.Cmd, ui.Key9).Chosen() {
+		p.fitToScreen()
+	}
+	if m.Item("鼠标穿透").Shortcut(ui.Cmd, ui.KeyG).Chosen() {
+		p.toggleGhost()
+	}
 	if m.Item("原始大小").Shortcut(ui.Cmd, ui.Key0).Disabled(p.zoom == 1).Chosen() {
 		p.setZoom(1, -1, -1)
 	}
@@ -275,6 +335,7 @@ func (p *pin) setZoom(zoom, x, y float64) {
 		Height: int(math.Round(h)),
 	})
 	p.zoom = zoom
+	p.syncToolbar()
 	p.flash(fmt.Sprintf("%.0f%%", zoom*100))
 }
 
@@ -334,32 +395,204 @@ func (p *pin) cursor() ui.Cursor {
 // recognizeText finds the text in the image in the background, for the
 // pointer to select.
 func (p *pin) recognizeText() {
+	cfg := p.a.configSnapshot()
+	if !cfg.PinSelectText {
+		return
+	}
 	p.recognizing = true
-	img, langs := p.img, p.a.cfg.OCRLanguages
+	img, langs, gen := p.img, slices.Clone(cfg.OCRLanguages), p.ocrGen
 	go func() {
 		data, err := encodePNG(img, png.BestSpeed)
 		var res ocr.Result
 		if err == nil {
-			res, err = ocr.Recognize(data, langs...)
+			res, err = p.a.recognizeImage(data, langs...)
 		}
-		p.win.Update(func() {
-			p.recognizing = false
-			if err != nil {
-				if !errors.Is(err, ocr.ErrUnsupported) {
-					log.Printf("贴图文字识别: %v", err)
-				}
-				return
-			}
-			p.text = newTextLayer(res)
-			if !p.text.empty() && !p.dragging {
-				p.flash("可以直接选择文字")
-			}
-		})
+		p.win.Update(func() { p.finishRecognition(gen, res, err) })
 	}()
 }
 
-func (p *pin) save() { p.a.use(actSave, p.img, mygo.Rectangle{}) }
+func (p *pin) finishRecognition(gen uint64, res ocr.Result, err error) {
+	if gen != p.ocrGen {
+		return
+	}
+	p.recognizing = false
+	if err != nil {
+		if !errors.Is(err, ocr.ErrUnsupported) {
+			log.Printf("贴图文字识别: %v", err)
+		}
+		return
+	}
+	p.text = newTextLayer(res)
+	if !p.text.empty() && !p.dragging && p.mode == pinView && !p.hidden && !p.ghost {
+		p.flash("可以直接选择文字")
+	}
+}
+
+// Export uses the original logical width, independent of the current zoom.
+func (p *pin) exportScale() float64 {
+	if p.img == nil || p.w <= 0 {
+		return 1
+	}
+	scale := float64(p.img.Rect.Dx()) / p.w
+	if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return 1
+	}
+	return scale
+}
+
+func (p *pin) save() { p.a.useWith(actSave, p.img, mygo.Rectangle{}, false, p.exportScale()) }
+
+func (p *pin) quickSave() { p.a.useWith(actQuickSave, p.img, mygo.Rectangle{}, false, p.exportScale()) }
 
 func (p *pin) recognize() { p.a.use(actOCR, p.img, p.win.Bounds()) }
 
 func (p *pin) close() { p.win.Close() }
+
+func (p *pin) clearSelection() {
+	if p.hasSelection() {
+		p.clearSelAt = time.Now()
+	}
+	p.focus = p.anchor
+}
+
+func shouldDoubleClickClose(now, clearSelAt time.Time, nearTextGuard bool) bool {
+	return !nearTextGuard && (clearSelAt.IsZero() || now.Sub(clearSelAt) >= 450*time.Millisecond)
+}
+
+func (p *pin) nearText(x, y float64) bool {
+	if p.text.empty() || p.size.X <= 0 || p.size.Y <= 0 {
+		return false
+	}
+	for _, l := range p.text.lines {
+		b := l.Box
+		mx, my := b.H*.2+6/float64(p.size.X), b.H*.2+6/float64(p.size.Y)
+		if x >= b.X-mx && x <= b.X+b.W+mx && y >= b.Y-my && y <= b.Y+b.H+my {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *pin) stopGestures() {
+	p.selecting, p.dragging, p.cmdDragPending = false, false, false
+	p.hovered = false
+	if p.edit.grab != handleNone {
+		p.edit.crop, p.edit.grab = p.edit.original, handleNone
+	}
+	if p.edit.canvas.busy() {
+		p.edit.canvas.HandlePointer(ui.InputEvent{Kind: ui.InputPointerUp, Canceled: true})
+	}
+}
+
+func (p *pin) toggleGhost() { p.setGhost(!p.ghost) }
+
+func (p *pin) setGhost(on bool) {
+	if p.ghost == on || p.mode != pinView {
+		return
+	}
+	p.ghost = on
+	p.stopGestures()
+	p.hideToolbar()
+	p.win.SetIgnoreMouseEvents(on)
+	// Keep the user's opacity unchanged while applying a temporary override.
+	if on {
+		p.win.SetOpacity(.65)
+	} else {
+		p.win.SetOpacity(p.opacity)
+	}
+	p.win.Invalidate()
+	p.a.rebuildTray()
+}
+
+func (p *pin) dragPNG() error {
+	path, err := prepareDragPNG(p.img, "InfiShot")
+	if err != nil {
+		return err
+	}
+	data, err := pinDragData(path)
+	if err != nil {
+		return err
+	}
+	return p.win.StartDataDrag(data, mygo.DragOptions{Operations: transfer.Copy, Preview: pinPreview(p.img)})
+}
+
+func pinDragData(path string) (transfer.Data, error) {
+	file, err := transfer.FileData(path)
+	if err != nil {
+		return transfer.Data{}, err
+	}
+	uri, err := file.Read(transfer.FileList)
+	if err != nil {
+		return transfer.Data{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return transfer.Data{}, err
+	}
+	return transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, uri),
+		transfer.Bytes(transfer.URIList, uri),
+		transfer.Bytes(transfer.PNG, raw),
+	)), nil
+}
+
+func pinPreview(img *image.RGBA) *image.RGBA {
+	s := img.Rect.Size()
+	k := 160 / float64(max(s.X, s.Y))
+	if k >= 1 {
+		return img
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, max(1, int(math.Round(float64(s.X)*k))), max(1, int(math.Round(float64(s.Y)*k)))))
+	draw.ApproxBiLinear.Scale(dst, dst.Rect, img, img.Rect, draw.Src, nil)
+	return dst
+}
+
+func rotateCW90(img *image.RGBA) *image.RGBA {
+	b := img.Rect
+	out := image.NewRGBA(image.Rect(0, 0, b.Dy(), b.Dx()))
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			out.SetRGBA(b.Dy()-1-y, x, img.RGBAAt(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}
+
+func flipHorizontal(img *image.RGBA) *image.RGBA {
+	b := img.Rect
+	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			out.SetRGBA(b.Dx()-1-x, y, img.RGBAAt(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}
+
+func (p *pin) rotate() {
+	b := p.win.Bounds()
+	b.X += (b.Width - b.Height) / 2
+	b.Y += (b.Height - b.Width) / 2
+	b.Width, b.Height = b.Height, b.Width
+	p.w, p.h = p.h, p.w
+	p.applyEditedImage(rotateCW90(p.img))
+	p.win.SetBounds(b)
+	p.syncToolbar()
+}
+
+func (p *pin) flip() { p.applyEditedImage(flipHorizontal(p.img)) }
+
+func fitPinBounds(b, area mygo.Rectangle) (mygo.Rectangle, float64) {
+	k := min(1, float64(area.Width*85/100)/float64(b.Width), float64(area.Height*85/100)/float64(b.Height))
+	b.Width, b.Height = max(1, int(math.Round(float64(b.Width)*k))), max(1, int(math.Round(float64(b.Height)*k)))
+	b.X, b.Y = area.X+(area.Width-b.Width)/2, area.Y+(area.Height-b.Height)/2
+	return b, k
+}
+
+func (p *pin) fitToScreen() {
+	b := p.win.Bounds()
+	target, k := fitPinBounds(b, mygo.Screen.DisplayMatching(b).WorkArea)
+	p.zoom *= k
+	p.win.SetBounds(target)
+	p.syncToolbar()
+}

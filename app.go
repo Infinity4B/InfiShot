@@ -88,6 +88,7 @@ func (a *app) ready() {
 		"captureShortcut":      func() { a.capture(false) },
 		"ocrShortcut":          func() { a.capture(true) },
 		"pinClipboardShortcut": a.pinClipboard,
+		"togglePinsShortcut":   a.toggleAllPinsVisible,
 		"fullscreenShortcut":   a.captureFullscreen,
 		"lastRegionShortcut":   a.captureLastRegion,
 		"delayCaptureShortcut": a.triggerDelayCapture,
@@ -256,7 +257,7 @@ func (a *app) menu() *mygo.Menu {
 			a.afterMenuClosed(fn)
 		}
 	}
-	return mygo.NewMenu([]*mygo.MenuItem{
+	items := []*mygo.MenuItem{
 		{Label: "截图", Accelerator: a.cfg.CaptureShortcut, Click: later(func() { a.capture(false) })},
 		{Label: "全屏截图", Accelerator: a.cfg.FullscreenShortcut, Click: later(a.captureFullscreen)},
 		{Label: "复截上次区域", Accelerator: a.cfg.LastRegionShortcut, Click: later(a.captureLastRegion)},
@@ -269,6 +270,7 @@ func (a *app) menu() *mygo.Menu {
 		mygo.Separator(),
 		{Label: "从剪贴板贴图", Accelerator: a.cfg.PinClipboardShortcut, Click: func(*mygo.MenuItem, *mygo.Window) { a.pinClipboard() }},
 		a.historyMenu(),
+		{Label: a.togglePinsLabel(), Accelerator: a.cfg.TogglePinsShortcut, Click: func(*mygo.MenuItem, *mygo.Window) { a.toggleAllPinsVisible() }},
 		{Label: "关闭所有贴图", Click: func(*mygo.MenuItem, *mygo.Window) { a.closePins() }},
 		mygo.Separator(),
 		{Label: "设置…", Accelerator: "Cmd+,", Click: func(*mygo.MenuItem, *mygo.Window) { a.openSettings() }},
@@ -282,7 +284,16 @@ func (a *app) menu() *mygo.Menu {
 		}},
 		mygo.Separator(),
 		{Label: "退出 InfiShot", Role: mygo.RoleQuit},
-	})
+	}
+	if n := a.ghostCount(); n > 0 {
+		items = append([]*mygo.MenuItem{{Label: fmt.Sprintf("恢复所有穿透贴图 (%d)", n), Click: func(*mygo.MenuItem, *mygo.Window) {
+			for _, p := range a.pins {
+				p.setGhost(false)
+			}
+			a.notify("已恢复所有穿透贴图", "")
+		}}, mygo.Separator()}, items...)
+	}
+	return mygo.NewMenu(items)
 }
 
 func (a *app) displays() []mygo.Display {
@@ -640,7 +651,7 @@ func (a *app) saved(path string) {
 func (a *app) lowerPins() {
 	for _, p := range a.pins {
 		if p.win != nil && !p.win.IsDestroyed() {
-			lowerPin(p.win)
+			p.setLevel(lowerPin)
 		}
 	}
 }
@@ -648,7 +659,7 @@ func (a *app) lowerPins() {
 func (a *app) raisePins() {
 	for _, p := range a.pins {
 		if p.win != nil && !p.win.IsDestroyed() {
-			raisePin(p.win)
+			p.setLevel(raisePin)
 		}
 	}
 }
@@ -704,6 +715,56 @@ func imagePlacement(img *image.RGBA, scale float64) mygo.Rectangle {
 	return at
 }
 
+func (a *app) ghostCount() int {
+	n := 0
+	for _, p := range a.pins {
+		if p.ghost {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *app) hasHiddenPins() bool {
+	return slices.ContainsFunc(a.pins, func(p *pin) bool { return p.hidden })
+}
+
+func (a *app) togglePinsLabel() string {
+	if a.hasHiddenPins() {
+		return "显示所有贴图"
+	}
+	return "隐藏所有贴图"
+}
+
+func (a *app) toggleAllPinsVisible() {
+	// Restore only windows hidden by this command. A new pin may have
+	// appeared while the earlier group was hidden.
+	restore := a.hasHiddenPins()
+	for _, p := range a.pins {
+		if p.win == nil || p.win.IsDestroyed() {
+			continue
+		}
+		if restore {
+			if !p.hidden {
+				continue
+			}
+			p.hidden = false
+			p.restoreLevel()
+			p.win.ShowInactive()
+			p.win.Invalidate()
+			if p.mode != pinView {
+				p.showToolbar()
+			}
+		} else if p.win.IsVisible() {
+			p.hidden = true
+			p.stopGestures()
+			p.hideToolbar()
+			p.win.Hide()
+		}
+	}
+	a.rebuildTray()
+}
+
 func (a *app) closePins() {
 	for _, p := range slices.Clone(a.pins) {
 		p.close()
@@ -712,6 +773,9 @@ func (a *app) closePins() {
 
 func (a *app) removePin(p *pin) {
 	a.pins = slices.DeleteFunc(a.pins, func(q *pin) bool { return q == p })
+	if p.ghost || p.hidden {
+		a.rebuildTray()
+	}
 }
 
 func (a *app) removeOCR(o *ocrWindow) {
