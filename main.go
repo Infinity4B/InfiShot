@@ -53,6 +53,9 @@ func main() {
 	mygo.App.OnWindowAllClosed(func() {})
 
 	a := &app{}
+	// Register URL Scheme handler before Run so cold-start deep links are queued
+	// and dispatched once a.ready() finishes.
+	mygo.App.OnOpenURL(func(raw string) { a.handleURL(raw) })
 	// args are the second instance's, without the program's path.
 	mygo.App.OnSecondInstance(func(args []string, _ string) { a.run(command(args)) })
 	mygo.App.WhenReady(func() {

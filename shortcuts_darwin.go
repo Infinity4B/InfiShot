@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"strconv"
 	"sync"
 
 	"github.com/Infinity4B/infishot/internal/macos"
@@ -45,22 +46,95 @@ var loadCarbon = sync.OnceValue(func() error {
 })
 
 // A missing key code must not be read as zero (ANSI A).
-func symbolicHotKey(get func(string) (int, bool)) (hotKey, bool) {
+func symbolicHotKey(get func(string) (int, bool)) (hotKey, int, bool, bool) {
 	enabled, _ := get("kHISymbolicHotKeyEnabled")
 	code, hasCode := get("kHISymbolicHotKeyCode")
 	mods, hasMods := get("kHISymbolicHotKeyModifiers")
-	// Carbon includes the Fn bit on function and arrow keys. Compare only
-	// the modifiers expressible in MyGo accelerators.
+	id, hasID := get("kHISymbolicHotKeyID")
+	// Carbon includes the Fn bit (0x20000) on function and arrow keys. Compare
+	// only the modifiers expressible in MyGo accelerators.
 	key := hotKey{uint32(code), uint32(mods) & (cmdMask | shiftMask | altMask | ctrlMask)}
-	return key, enabled == 1 && hasCode && hasMods && code >= 0
+	return key, id, hasID, enabled == 1 && hasCode && hasMods && code >= 0
 }
 
-func systemHotKeys() map[hotKey]bool {
+// cocoaToCarbonMods converts Cocoa NSEventModifierFlags (used in
+// com.apple.symbolichotkeys) to Carbon modifier bits.
+func cocoaToCarbonMods(cocoa uint32) uint32 {
+	var out uint32
+	if cocoa&(1<<20) != 0 {
+		out |= cmdMask
+	}
+	if cocoa&(1<<17) != 0 {
+		out |= shiftMask
+	}
+	if cocoa&(1<<19) != 0 {
+		out |= altMask
+	}
+	if cocoa&(1<<18) != 0 {
+		out |= ctrlMask
+	}
+	return out
+}
+
+// userDefaultsSymbolicHotKeyNames reads user-customized macOS symbolic hotkey
+// IDs from com.apple.symbolichotkeys (best-effort; returns nil on failure).
+func userDefaultsSymbolicHotKeyNames() map[hotKey]string {
+	ud := macos.Send(macos.Send(macos.Class("NSUserDefaults"), "alloc"), "initWithSuiteName:", macos.String("com.apple.symbolichotkeys"))
+	if ud == 0 {
+		return nil
+	}
+	defer macos.Release(ud)
+	dict := macos.Send(ud, "dictionaryForKey:", macos.String("AppleSymbolicHotKeys"))
+	if dict == 0 {
+		return nil
+	}
+	allKeys := macos.Send(dict, "allKeys")
+	if allKeys == 0 {
+		return nil
+	}
+	names := map[hotKey]string{}
+	for i := 0; i < macos.Count(allKeys); i++ {
+		keyObj := macos.At(allKeys, i)
+		idStr := macos.GoString(keyObj)
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			continue
+		}
+		name := symbolicHotKeyName(id)
+		if name == "" {
+			continue
+		}
+		entry := macos.Send(dict, "objectForKey:", keyObj)
+		if entry == 0 || int(macos.Float(macos.Get(entry, "enabled"))) != 1 {
+			continue
+		}
+		val := macos.Get(entry, "value")
+		if val == 0 {
+			continue
+		}
+		params := macos.Get(val, "parameters")
+		if macos.Count(params) < 3 {
+			continue
+		}
+		code := int(macos.Float(macos.At(params, 1)))
+		cocoaMods := uint32(macos.Float(macos.At(params, 2)))
+		if code < 0 || code >= 0xffff {
+			continue
+		}
+		k := hotKey{code: uint32(code), mods: cocoaToCarbonMods(cocoaMods)}
+		if names[k] == "" {
+			names[k] = name
+		}
+	}
+	return names
+}
+
+func systemHotKeys() map[hotKey]string {
 	if err := loadCarbon(); err != nil {
 		log.Print(err)
 		return nil
 	}
-	keys := map[hotKey]bool{}
+	keys := map[hotKey]string{}
 	macos.WithPool(func() {
 		var array objc.ID
 		if st := carbon.copyKeys(&array); st != 0 || array == 0 {
@@ -68,14 +142,28 @@ func systemHotKeys() map[hotKey]bool {
 			return
 		}
 		defer macos.Release(array)
+		udNames := userDefaultsSymbolicHotKeyNames()
 		for i := 0; i < macos.Count(array); i++ {
 			entry := macos.At(array, i)
-			key, enabled := symbolicHotKey(func(name string) (int, bool) {
+			key, id, hasID, enabled := symbolicHotKey(func(name string) (int, bool) {
 				n := macos.Get(entry, name)
 				return int(macos.Float(n)), n != 0
 			})
-			if enabled {
-				keys[key] = true
+			if !enabled {
+				continue
+			}
+			var label string
+			if hasID {
+				label = symbolicHotKeyName(id)
+			}
+			if label == "" {
+				label = udNames[key]
+			}
+			if label == "" {
+				label = defaultSystemHotKeyName(key)
+			}
+			if prev, exists := keys[key]; !exists || (prev == "" && label != "") {
+				keys[key] = label
 			}
 		}
 	})

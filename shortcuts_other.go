@@ -2,5 +2,5 @@
 
 package main
 
-func systemHotKeys() map[hotKey]bool    { return nil }
+func systemHotKeys() map[hotKey]string  { return nil }
 func probeExclusiveHotKey(hotKey) error { return nil }
