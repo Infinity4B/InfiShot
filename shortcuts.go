@@ -48,7 +48,7 @@ type registrar interface {
 type shortcutManager struct {
 	reg        registrar
 	actions    map[string]func()
-	system     func() map[hotKey]bool
+	system     func() map[hotKey]string
 	probe      func(hotKey) error
 	registered map[string]string
 	status     map[string]shortcutStatus
@@ -83,7 +83,7 @@ func (m *shortcutManager) CheckAccelerator(excludeID, acc string) shortcutStatus
 	return m.check(excludeID, acc, m.cfg, m.system)
 }
 
-func (m *shortcutManager) check(id, acc string, cfg config, system func() map[hotKey]bool) shortcutStatus {
+func (m *shortcutManager) check(id, acc string, cfg config, system func() map[hotKey]string) shortcutStatus {
 	if acc == "" {
 		return shortcutStatus{shortcutEmpty, ""}
 	}
@@ -96,8 +96,12 @@ func (m *shortcutManager) check(id, acc string, cfg config, system func() map[ho
 			return shortcutStatus{conflictInternal, "与「" + s.label + "」重复"}
 		}
 	}
-	if system()[key] {
-		return shortcutStatus{conflictSystem, "macOS 已占用"}
+	if sysName, occupied := system()[key]; occupied {
+		detail := "macOS 已占用"
+		if sysName != "" {
+			detail = "macOS 已占用（" + sysName + "）"
+		}
+		return shortcutStatus{conflictSystem, detail}
 	}
 	if own, err := parseHotKey(m.registered[id]); err != nil || own != key {
 		if err := m.probe(key); err != nil {
@@ -108,6 +112,19 @@ func (m *shortcutManager) check(id, acc string, cfg config, system func() map[ho
 		}
 	}
 	return shortcutStatus{shortcutOK, ""}
+}
+
+// Recheck unregisters active bindings and re-runs system and exclusive conflict
+// probes for every shortcut against the current configuration.
+func (m *shortcutManager) Recheck() {
+	if m.suspended {
+		return
+	}
+	for id, acc := range m.registered {
+		m.reg.Unregister(acc)
+		delete(m.registered, id)
+	}
+	m.Reconcile(m.cfg)
 }
 
 func (m *shortcutManager) Reconcile(cfg config) {
@@ -315,4 +332,202 @@ func accelerator(ev ui.InputEvent) string {
 		}
 	}
 	return strings.Join(append(parts, key), "+")
+}
+
+// symbolicHotKeyName maps common macOS Carbon SymbolicHotKey IDs to localized
+// Chinese feature names so conflict diagnostics tell the user what owns a key.
+func symbolicHotKeyName(id int) string {
+	switch id {
+	case 28:
+		return "系统截屏（全屏保存）"
+	case 29:
+		return "系统截屏（全屏复制）"
+	case 30:
+		return "系统截屏（选区保存）"
+	case 31:
+		return "系统截屏（选区复制）"
+	case 32:
+		return "调度中心"
+	case 33:
+		return "应用程序窗口"
+	case 36:
+		return "显示桌面"
+	case 52:
+		return "自动隐藏程序坞"
+	case 60:
+		return "切换上一个输入源"
+	case 61:
+		return "切换输入源菜单"
+	case 64:
+		return "聚焦搜索"
+	case 65:
+		return "访达搜索窗口"
+	case 79:
+		return "向左切换空间"
+	case 81:
+		return "向右切换空间"
+	case 118:
+		return "切换到桌面 1"
+	case 119:
+		return "切换到桌面 2"
+	case 120:
+		return "切换到桌面 3"
+	case 121:
+		return "切换到桌面 4"
+	case 160:
+		return "启动台"
+	case 163:
+		return "通知中心"
+	case 175:
+		return "勿扰模式"
+	case 184:
+		return "系统截屏与录屏选项"
+	case 190:
+		return "快速备忘录"
+	default:
+		return ""
+	}
+}
+
+var defaultSystemHotKeys = func() map[hotKey]int {
+	entries := []struct {
+		acc string
+		id  int
+	}{
+		{"Cmd+Shift+3", 28},
+		{"Cmd+Ctrl+Shift+3", 29},
+		{"Cmd+Shift+4", 30},
+		{"Cmd+Ctrl+Shift+4", 31},
+		{"Ctrl+Up", 32},
+		{"Ctrl+Down", 33},
+		{"F11", 36},
+		{"Cmd+Alt+D", 52},
+		{"Ctrl+Space", 60},
+		{"Ctrl+Alt+Space", 61},
+		{"Cmd+Space", 64},
+		{"Cmd+Alt+Space", 65},
+		{"Ctrl+Left", 79},
+		{"Ctrl+Right", 81},
+		{"Cmd+Shift+5", 184},
+	}
+	m := make(map[hotKey]int, len(entries))
+	for _, e := range entries {
+		if k, err := parseHotKey(e.acc); err == nil {
+			m[k] = e.id
+		}
+	}
+	return m
+}()
+
+func defaultSystemHotKeyName(k hotKey) string {
+	if id, ok := defaultSystemHotKeys[k]; ok {
+		return symbolicHotKeyName(id)
+	}
+	return ""
+}
+
+type shortcutPreset struct {
+	id       string
+	name     string
+	bindings map[string]string
+}
+
+var shortcutPresets = []shortcutPreset{
+	{
+		id:   "default",
+		name: "默认组合",
+		bindings: map[string]string{
+			"captureShortcut":      "Cmd+Ctrl+A",
+			"ocrShortcut":          "Ctrl+Shift+O",
+			"pinClipboardShortcut": "Ctrl+Shift+V",
+			"fullscreenShortcut":   "",
+			"lastRegionShortcut":   "",
+			"delayCaptureShortcut": "",
+			"togglePinsShortcut":   "",
+		},
+	},
+	{
+		id:   "low_conflict",
+		name: "低冲突组合 (⌥+字母)",
+		bindings: map[string]string{
+			"captureShortcut":      "Alt+A",
+			"ocrShortcut":          "Alt+O",
+			"pinClipboardShortcut": "Alt+V",
+			"fullscreenShortcut":   "Alt+F",
+			"lastRegionShortcut":   "Alt+R",
+			"delayCaptureShortcut": "Alt+D",
+			"togglePinsShortcut":   "Alt+T",
+		},
+	},
+	{
+		id:   "function_keys",
+		name: "功能键组合",
+		bindings: map[string]string{
+			"captureShortcut":      "F1",
+			"ocrShortcut":          "F2",
+			"pinClipboardShortcut": "F3",
+			"fullscreenShortcut":   "F4",
+			"lastRegionShortcut":   "F5",
+			"delayCaptureShortcut": "F6",
+			"togglePinsShortcut":   "F7",
+		},
+	},
+}
+
+func shortcutPresetNames() []string {
+	names := make([]string, len(shortcutPresets))
+	for i, p := range shortcutPresets {
+		names[i] = p.name
+	}
+	return names
+}
+
+func findShortcutPreset(name string) (shortcutPreset, bool) {
+	for _, p := range shortcutPresets {
+		if p.name == name || p.id == name {
+			return p, true
+		}
+	}
+	return shortcutPreset{}, false
+}
+
+func applyShortcutPreset(cfg *config, name string) bool {
+	p, ok := findShortcutPreset(name)
+	if !ok {
+		return false
+	}
+	for _, s := range shortcutSpecs {
+		*s.field(cfg) = p.bindings[s.id]
+	}
+	return true
+}
+
+type shortcutDiagSummary struct {
+	registered int
+	conflicts  int
+	reserved   int
+	empty      int
+}
+
+func (m *shortcutManager) summary() shortcutDiagSummary {
+	var sum shortcutDiagSummary
+	if m == nil {
+		return sum
+	}
+	for _, s := range shortcutSpecs {
+		st := m.status[s.id]
+		switch st.state {
+		case shortcutOK:
+			if m.actions[s.id] != nil {
+				sum.registered++
+			} else {
+				sum.reserved++
+			}
+		case shortcutEmpty, "":
+			sum.empty++
+		default:
+			sum.conflicts++
+		}
+	}
+	return sum
 }

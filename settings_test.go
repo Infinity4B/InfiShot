@@ -20,7 +20,7 @@ func settingsTester(t *testing.T) (*settingsWindow, *ui.Tester) {
 	a.shortcuts.Reconcile(a.cfg)
 	w := newSettings(a, &fakeLogin{})
 	w.close = func() { t.Fatal("unexpected close") }
-	return w, ui.NewTester(w.view, 580, 480)
+	return w, ui.NewTester(w.view, settingsWindowWidth, settingsWindowHeight)
 }
 
 func settingsClick(t *testing.T, v *ui.Tester, label string) {
@@ -38,7 +38,7 @@ func TestSettingsTabs(t *testing.T) {
 			t.Fatal(i, v.Texts())
 		}
 		if i == 1 {
-			if r, ok := v.Find("无法检测其他应用共享或拦截的按键。预留项暂不注册。"); !ok || r.Y+r.H > 480 {
+			if r, ok := v.Find("探测边界：无法检测其他应用共享注册或事件拦截的按键；预留项暂不注册。"); !ok || r.Y+r.H > settingsWindowHeight {
 				t.Fatal(r, v.Texts())
 			}
 		}
@@ -162,20 +162,20 @@ func TestSettingsExternalWarnings(t *testing.T) {
 	settingsClick(t, v, "快捷键")
 	m := w.a.shortcuts
 	k, _ := parseHotKey("Alt+F2")
-	m.system = func() map[hotKey]bool { return map[hotKey]bool{k: true} }
+	m.system = func() map[hotKey]string { return map[hotKey]string{k: "聚焦搜索"} }
 	m.probe = func(key hotKey) error {
 		if key == k {
 			return errExclusive
 		}
 		return nil
 	}
-	for _, message := range []string{"macOS 已占用", "其他应用独占"} {
+	for _, message := range []string{"macOS 已占用（聚焦搜索）", "其他应用独占"} {
 		settingsClick(t, v, "录制截图")
 		v.Key(ui.Alt, ui.KeyF2)
 		if !v.HasText(message) || m.registered["captureShortcut"] != "Cmd+Ctrl+A" {
 			t.Fatal(v.Texts())
 		}
-		m.system = func() map[hotKey]bool { return nil }
+		m.system = func() map[hotKey]string { return nil }
 	}
 	closed := 0
 	w.close = func() { closed++ }
@@ -199,5 +199,92 @@ func TestSettingsTemplate(t *testing.T) {
 	settingsClick(t, v, "记住标注颜色和粗细开关")
 	if w.a.cfg.FilenameTemplate != "Shot_{w}" || w.a.cfg.RememberAnnotateStyle {
 		t.Fatal(w.a.cfg)
+	}
+}
+
+func TestSettingsShortcutDiagnosisBannerAndPresets(t *testing.T) {
+	w, v := settingsTester(t)
+	settingsClick(t, v, "快捷键")
+
+	if !v.HasText("诊断正常：已注册 3 项快捷键，未发现已知冲突") || !v.HasText("已注册") {
+		t.Fatalf("expected healthy banner and registered badge: %v", v.Texts())
+	}
+
+	// Simulate macOS occupying Cmd+Ctrl+A and trigger recheck via button.
+	k, _ := parseHotKey("Cmd+Ctrl+A")
+	w.a.shortcuts.system = func() map[hotKey]string { return map[hotKey]string{k: "聚焦搜索"} }
+	settingsClick(t, v, "重新检测冲突")
+	if !v.HasText("发现 1 项快捷键冲突（已注册 2 项），可修改组合或应用推荐预设") || !v.HasText("macOS 已占用（聚焦搜索）") {
+		t.Fatalf("expected conflict banner and named macOS badge: %v", v.Texts())
+	}
+
+	// Apply low-conflict preset (Alt+letter) and verify recovery + persistence.
+	w.preset = shortcutPresets[1].name
+	v.Frame()
+	settingsClick(t, v, "应用预设")
+	if w.a.cfg.CaptureShortcut != "Alt+A" || w.a.cfg.OCRShortcut != "Alt+O" || w.a.cfg.FullscreenShortcut != "Alt+F" {
+		t.Fatalf("preset not applied: %+v", w.a.cfg)
+	}
+	if !v.HasText("诊断正常：已注册 3 项快捷键，未发现已知冲突") {
+		t.Fatalf("expected healthy banner after switching preset: %v", v.Texts())
+	}
+	cfg, _, err := loadConfig(w.a.cfgPath)
+	if err != nil || cfg.CaptureShortcut != "Alt+A" || cfg.TogglePinsShortcut != "Alt+T" {
+		t.Fatalf("preset not persisted: %+v, err=%v", cfg, err)
+	}
+
+	// Apply function-keys preset.
+	w.preset = shortcutPresets[2].name
+	v.Frame()
+	settingsClick(t, v, "应用预设")
+	if w.a.cfg.CaptureShortcut != "F1" || w.a.cfg.OCRShortcut != "F2" || w.a.cfg.PinClipboardShortcut != "F3" {
+		t.Fatalf("function-key preset not applied: %+v", w.a.cfg)
+	}
+}
+
+func TestSettingsOpenTabAndGeneralURLScheme(t *testing.T) {
+	w, v := settingsTester(t)
+	var copied string
+	var notified []string
+	w.a.clipboardText = func(text string) { copied = text }
+	w.a.notifyFn = func(title, body string) { notified = append(notified, title) }
+	w.a.settings = w
+
+	// Unregistered badge initially.
+	w.urlSchemeRegistered = func(scheme string) bool { return false }
+	v.Frame()
+	if !v.HasText("未注册") {
+		t.Fatalf("expected unregistered URL scheme badge: %v", v.Texts())
+	}
+
+	// Registered badge when system registers infishot://.
+	w.urlSchemeRegistered = func(scheme string) bool { return scheme == "infishot" }
+	v.Frame()
+	if !v.HasText("已注册") {
+		t.Fatalf("expected registered URL scheme badge: %v", v.Texts())
+	}
+
+	// Copy example command.
+	settingsClick(t, v, "复制调用示例")
+	if copied != urlSchemeExampleCmd || len(notified) != 1 {
+		t.Fatalf("copied=%q notified=%v", copied, notified)
+	}
+
+	// Toggle Quick Access in General tab.
+	settingsClick(t, v, "截图后显示快捷浮窗开关")
+	if !w.a.cfg.QuickAccessEnabled {
+		t.Fatal("QuickAccessEnabled was not enabled")
+	}
+
+	// openSettingsTab switches tab cleanly (used by infishot://settings?tab=shortcuts).
+	w.a.openSettingsTab(1)
+	v.Frame()
+	if w.tab != 1 || !v.HasText("重新检测冲突") {
+		t.Fatalf("openSettingsTab(1) did not switch to shortcuts tab: tab=%d texts=%v", w.tab, v.Texts())
+	}
+	w.a.openSettingsTab(3)
+	v.Frame()
+	if w.tab != 3 || !v.HasText("识别语言") {
+		t.Fatalf("openSettingsTab(3) did not switch to OCR tab: tab=%d texts=%v", w.tab, v.Texts())
 	}
 }

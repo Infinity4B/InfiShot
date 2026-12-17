@@ -10,6 +10,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+const (
+	settingsWindowWidth  = 620
+	settingsWindowHeight = 560
+	urlSchemeExampleCmd  = `open "infishot://capture"`
+)
+
 type loginService interface {
 	OpenAtLogin() bool
 	SetOpenAtLogin(bool) error
@@ -23,7 +29,10 @@ type settingsWindow struct {
 	login                         loginService
 	atLogin                       bool
 	loginNote, saveNote           string
+	urlCopyNote                   string
+	urlSchemeRegistered           func(string) bool
 	recording, warningID, warning string
+	preset                        string
 	quality, seconds, delay       float64
 	format, mode                  string
 	languages                     [3]bool
@@ -35,9 +44,19 @@ var modeValues = []string{"auto", "always_silent", "always_popup"}
 
 func newSettings(a *app, login loginService) *settingsWindow {
 	cfg := a.configSnapshot()
-	w := &settingsWindow{a: a, draft: cfg, login: login, atLogin: login.OpenAtLogin(),
-		quality: float64(cfg.ExportQuality), seconds: float64(cfg.QuickAccessSeconds), delay: float64(cfg.DelaySeconds),
-		format: strings.ToUpper(cfg.ExportFormat), mode: modeLabels[max(0, slices.Index(modeValues, cfg.OCRDisplayMode))]}
+	w := &settingsWindow{
+		a:                   a,
+		draft:               cfg,
+		login:               login,
+		atLogin:             login.OpenAtLogin(),
+		preset:              shortcutPresets[0].name,
+		quality:             float64(cfg.ExportQuality),
+		seconds:             float64(cfg.QuickAccessSeconds),
+		delay:               float64(cfg.DelaySeconds),
+		format:              strings.ToUpper(cfg.ExportFormat),
+		mode:                modeLabels[max(0, slices.Index(modeValues, cfg.OCRDisplayMode))],
+		urlSchemeRegistered: func(string) bool { return false },
+	}
 	if cfg.ExportFormat == "webp" {
 		w.format = "WebP"
 	}
@@ -50,10 +69,36 @@ func newSettings(a *app, login loginService) *settingsWindow {
 	return w
 }
 
+func (w *settingsWindow) selectTab(tab int) {
+	tab = clampInt(tab, 0, 3)
+	if w.tab != tab {
+		w.cancelRecording()
+		w.tab = tab
+	}
+	if w.win != nil && !w.win.IsDestroyed() {
+		w.win.Invalidate()
+	}
+}
+
 func (a *app) openSettings() {
-	if a.settings == nil || a.settings.win.IsDestroyed() {
+	a.openSettingsTab(-1)
+}
+
+func (a *app) openSettingsTab(tab int) {
+	if a.settings == nil || (a.settings.win != nil && a.settings.win.IsDestroyed()) {
 		w := newSettings(a, mygo.App)
-		w.win = mygo.NewWindow(mygo.WindowOptions{Title: "InfiShot 设置", Width: 580, Height: 480, DisableResize: true, DisableMaximize: true, Content: ui.View(w.view)})
+		w.urlSchemeRegistered = mygo.App.IsURLSchemeRegistered
+		if tab >= 0 {
+			w.tab = clampInt(tab, 0, 3)
+		}
+		w.win = mygo.NewWindow(mygo.WindowOptions{
+			Title:           "InfiShot 设置",
+			Width:           settingsWindowWidth,
+			Height:          settingsWindowHeight,
+			DisableResize:   true,
+			DisableMaximize: true,
+			Content:         ui.View(w.view),
+		})
 		w.close = w.win.Close
 		w.win.OnBlur(w.cancelRecording)
 		w.win.OnFocus(func() {
@@ -70,9 +115,13 @@ func (a *app) openSettings() {
 			}
 		})
 		a.settings = w
+	} else if tab >= 0 {
+		a.settings.selectTab(tab)
 	}
-	mygo.App.Focus()
-	a.settings.win.Focus()
+	if a.settings.win != nil {
+		mygo.App.Focus()
+		a.settings.win.Focus()
+	}
 }
 
 func (w *settingsWindow) save() {
@@ -99,7 +148,7 @@ func (w *settingsWindow) view(c *ui.Context) {
 			w.close()
 		}
 	})
-	ui.Column(c).Fill().Padding(18, 24).Gap(10).Children(func() {
+	ui.Column(c).Fill().Padding(16, 22).Gap(10).Children(func() {
 		if ui.Tabs(c, &w.tab, "常规", "快捷键", "标注与导出", "OCR 与贴图").Changed() {
 			w.cancelRecording()
 		}
@@ -122,7 +171,7 @@ func (w *settingsWindow) view(c *ui.Context) {
 }
 
 func settingRow(c *ui.Context, label string, controls func()) {
-	ui.Row(c).Height(34).AlignItems(ui.Center).Gap(10).Children(func() {
+	ui.Row(c).Height(32).AlignItems(ui.Center).Gap(10).Children(func() {
 		ui.Text(c, label).FontSize(13).Grow(1)
 		controls()
 	})
@@ -174,7 +223,24 @@ func (w *settingsWindow) general(c *ui.Context) {
 			w.save()
 		}
 	})
-	hint(c, "快捷浮窗和延时截图将在对应功能上线后生效。")
+	settingRow(c, "URL Scheme 自动化 (infishot://)", func() {
+		registered := w.urlSchemeRegistered != nil && w.urlSchemeRegistered(infiShotURLScheme)
+		if registered {
+			ui.Badge(c, "已注册").TextColor(okColor).Tooltip("系统已关联 infishot:// 协议")
+		} else {
+			ui.Badge(c, "未注册").TextColor(waitColor).Tooltip("打包为 InfiShot.app 并运行后自动注册 infishot:// 协议")
+		}
+		if ui.Button(c.Key("copy-url-example"), "复制调用示例").Clicked() {
+			w.a.writeClipboardText(urlSchemeExampleCmd)
+			w.urlCopyNote = "已复制调用示例：" + urlSchemeExampleCmd
+			w.a.notify("已复制 URL Scheme 示例", urlSchemeExampleCmd)
+		}
+	})
+	if w.urlCopyNote != "" {
+		hint(c, w.urlCopyNote)
+	} else {
+		hint(c, `示例：`+urlSchemeExampleCmd+`（支持 ocr / pin / settings?tab=shortcuts / toggle-pins）`)
+	}
 	settingRow(c, "手动编辑后请重启应用", func() {
 		if ui.Button(c, "打开配置文件…").Clicked() {
 			w.a.openConfig()
@@ -186,6 +252,15 @@ func (w *settingsWindow) cancelRecording() {
 	if w.recording != "" {
 		w.recording = ""
 		w.a.shortcuts.Resume()
+	}
+}
+
+func (w *settingsWindow) applyPreset(name string) {
+	w.cancelRecording()
+	w.warningID = ""
+	if applyShortcutPreset(&w.draft, name) {
+		w.preset = name
+		w.save()
 	}
 }
 
@@ -221,6 +296,20 @@ func (w *settingsWindow) record(s shortcutSpec, ev ui.InputEvent) bool {
 }
 
 func (w *settingsWindow) shortcuts(c *ui.Context) {
+	// Top summary diagnostic banner.
+	sum := w.a.shortcuts.summary()
+	bannerColor := okColor
+	bannerText := fmt.Sprintf("诊断正常：已注册 %d 项快捷键，未发现已知冲突", sum.registered)
+	if sum.conflicts > 0 {
+		bannerColor = waitColor
+		bannerText = fmt.Sprintf("发现 %d 项快捷键冲突（已注册 %d 项），可修改组合或应用推荐预设", sum.conflicts, sum.registered)
+	}
+	ui.Row(c).PaddingX(10).PaddingY(6).Radius(8).Gap(8).AlignItems(ui.Center).
+		Background(c.Theme().Background).Border(1, c.Theme().Border).Children(func() {
+		ui.Box(c).Size(8, 8).Radius(4).Background(bannerColor)
+		ui.Text(c, bannerText).FontSize(12).TextColor(bannerColor).Grow(1).MaxLines(1).Ellipsis("…").Tooltip(bannerText)
+	})
+
 	for _, s := range shortcutSpecs {
 		settingRow(c, s.label, func() {
 			st := w.a.shortcuts.status[s.id]
@@ -228,14 +317,13 @@ func (w *settingsWindow) shortcuts(c *ui.Context) {
 			if w.warningID == s.id {
 				message = w.warning
 			}
-			if message != "" {
-				text := message
-				if len([]rune(text)) > 14 {
-					text = "注册失败"
-				}
-				ui.Badge(c, text).Tooltip(message).TextColor(waitColor)
-			} else if w.a.shortcuts.actions[s.id] == nil {
-				ui.Badge(c, "预留")
+			switch {
+			case message != "":
+				ui.Badge(c, message).Tooltip(message).TextColor(waitColor)
+			case w.a.shortcuts.actions[s.id] == nil:
+				ui.Badge(c, "预留").Tooltip("对应功能接入后自动注册")
+			case st.state == shortcutOK:
+				ui.Badge(c, "已注册").Tooltip("已注册（未发现已知冲突）").TextColor(okColor)
 			}
 			label := *s.field(&w.draft)
 			if label == "" {
@@ -244,7 +332,7 @@ func (w *settingsWindow) shortcuts(c *ui.Context) {
 			if w.recording == s.id {
 				label = "请按组合键…"
 			}
-			b := ui.Button(c.Key(s.id), label).Width(204).Label("录制" + s.label)
+			b := ui.Button(c.Key(s.id), label).Width(186).Label("录制" + s.label)
 			if b.Clicked() {
 				w.cancelRecording()
 				w.warningID = ""
@@ -257,19 +345,24 @@ func (w *settingsWindow) shortcuts(c *ui.Context) {
 			}
 		})
 	}
-	settingRow(c, "Esc 取消录制，删除键清空", func() {
-		if ui.Button(c, "恢复默认").Clicked() {
+	ui.Row(c).Height(34).AlignItems(ui.Center).Gap(8).Children(func() {
+		ui.Select(c.Key("shortcut-preset"), &w.preset, shortcutPresetNames()).Width(176)
+		if ui.Button(c.Key("apply-preset"), "应用预设").Clicked() {
+			w.applyPreset(w.preset)
+		}
+		if ui.Button(c.Key("recheck-shortcuts"), "重新检测冲突").Clicked() {
 			w.cancelRecording()
 			w.warningID = ""
-			d := defaultConfig()
-			for _, s := range shortcutSpecs {
-				*s.field(&w.draft) = *s.field(&d)
-			}
-			w.save()
+			w.a.shortcuts.Recheck()
+			c.Invalidate()
+		}
+		ui.Spacer(c)
+		if ui.Button(c.Key("reset-shortcuts"), "恢复默认").Clicked() {
+			w.applyPreset(shortcutPresets[0].name)
 		}
 	})
-	hint(c, "无需辅助功能权限。可检测应用内重复、系统热键和独占热键。")
-	hint(c, "无法检测其他应用共享或拦截的按键。预留项暂不注册。")
+	hint(c, "Esc 取消录制，删除键清空。免辅助功能权限，可检测应用内重复、macOS 系统快捷键及独占热键。")
+	hint(c, "探测边界：无法检测其他应用共享注册或事件拦截的按键；预留项暂不注册。")
 }
 
 func (w *settingsWindow) chooseDirectory() {

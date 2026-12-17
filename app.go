@@ -41,15 +41,19 @@ type app struct {
 	// saves tracks open save panels keyed by image, so repeated ⇧⌘S on the same
 	// image focuses its panel while a different image opens its own panel.
 	// Open pins stay lowered whenever len(saves) > 0.
-	saves      map[*image.RGBA]saveHandle
-	savePanel  savePanel // nil uses platformSavePanel
-	hud        toastHUD
-	history    screenshotHistory
-	recentDirs []string
-	exportSeq  int
-	dispatch   func(func()) // main-thread dispatcher in headless tests
-	delay      *delayBadge
-	lastSel    lastSelection
+	saves       map[*image.RGBA]saveHandle
+	savePanel   savePanel // nil uses platformSavePanel
+	hud         toastHUD
+	qa          *quickAccessCard
+	history     screenshotHistory
+	recentDirs  []string
+	exportSeq   int
+	dispatch    func(func()) // main-thread dispatcher in headless tests
+	delay       *delayBadge
+	lastSel     lastSelection
+	urlMu       sync.Mutex
+	isReady     bool
+	pendingURLs []string
 	// Optional hooks for deterministic unit tests; nil uses production behavior.
 	toastFn         func(req toastReq)
 	notifyFn        func(title, body string)
@@ -63,6 +67,10 @@ type app struct {
 	startCaptureFn  func(ocrOnly bool)
 	mayCaptureFn    func() bool
 	hasOwnPopupMenu func() bool
+	urlDispatchFn   func(act urlAction)
+	togglePinsFn    func()
+	newPinFn        func(img *image.RGBA, at mygo.Rectangle) *pin
+	enterAnnotateFn func(p *pin)
 	// grantedAtStart is whether the app had the Screen Recording
 	// permission when it started: macOS lets it capture only then.
 	grantedAtStart bool
@@ -83,6 +91,7 @@ func (a *app) ready() {
 		log.Printf("暂停写入配置 %s: %v", path, err)
 	}
 	a.history.setLimit(a.cfg.HistoryLimit)
+	a.hud.avoidBounds = func() mygo.Rectangle { return a.qa.currentBounds() }
 	a.grantedAtStart = screenGranted()
 	a.shortcuts = newShortcutManager(mygo.GlobalShortcut, map[string]func(){
 		"captureShortcut":      func() { a.capture(false) },
@@ -124,6 +133,7 @@ func (a *app) ready() {
 			a.delay.close()
 		}
 		a.hud.close()
+		a.closeQuickAccess()
 		a.history.setLimit(0)
 		dragFiles.close()
 		a.tray.Destroy()
@@ -144,6 +154,7 @@ func (a *app) ready() {
 	if len(failed) > 0 {
 		a.notify("部分快捷键不可用", strings.Join(failed, "\n")+"\n请在「设置 → 快捷键」中修改。")
 	}
+	a.markReadyAndFlushURLs()
 }
 
 // MyGo delivers OnClick only when no menu is attached.
@@ -166,6 +177,9 @@ func (a *app) applyConfig(next config) {
 	next.normalize()
 	a.cfg = next
 	a.history.setLimit(next.HistoryLimit)
+	if !next.QuickAccessEnabled {
+		a.hideQuickAccess()
+	}
 	if a.shortcuts != nil {
 		a.shortcuts.Reconcile(next)
 	}
@@ -344,6 +358,12 @@ func (a *app) triggerDelayCapture() {
 }
 
 func (a *app) startDelayCapture(seconds int) {
+	a.startDelayCaptureWith(seconds, func() {
+		a.startInteractiveCapture(false)
+	})
+}
+
+func (a *app) startDelayCaptureWith(seconds int, onCapture func()) {
 	if a.screenshot != nil {
 		a.screenshot.focus(a.cursorPoint())
 		return
@@ -351,12 +371,11 @@ func (a *app) startDelayCapture(seconds int) {
 	if !a.mayCapture() {
 		return
 	}
+	a.hideQuickAccess()
 	if a.delay == nil {
 		a.delay = &delayBadge{a: a}
 	}
-	a.delay.start(seconds, func() {
-		a.startInteractiveCapture(false)
-	})
+	a.delay.start(seconds, onCapture)
 }
 
 func (a *app) recordLastSelection(displayBounds mygo.Rectangle, sel rect) {
@@ -381,6 +400,7 @@ func (a *app) captureFullscreen() {
 		return
 	}
 	a.hud.hide()
+	a.hideQuickAccess()
 	shot, err := captureFullscreenDisplay(a.displays(), a.cursorPoint(), a.takeRegion())
 	if err != nil {
 		a.fail("全屏截图失败", err)
@@ -402,6 +422,7 @@ func (a *app) captureLastRegion() {
 		return
 	}
 	a.hud.hide()
+	a.hideQuickAccess()
 	shot, at, scale, reason, err := captureLastRegionFrom(a.lastSel, a.displays(), a.takeRegion())
 	if err != nil {
 		a.fail("复截上次区域失败", err)
@@ -427,6 +448,7 @@ func (a *app) capture(ocrOnly bool) {
 		return
 	}
 	a.hud.hide()
+	a.hideQuickAccess()
 	// Get the windows and take all snapshots before any overlay is shown.
 	wins, err := capture.Windows()
 	if err != nil {
@@ -489,12 +511,13 @@ func (a *app) useWith(act action, img *image.RGBA, at mygo.Rectangle, invertOCR 
 			}
 			if a.copyPNG(data) {
 				a.record(e, img, data)
+				a.presentQuickAccess(img, scale, at, "", e.id)
 			}
 		}()
 	case actQuickSave:
-		a.export(img, scale, false)
+		a.exportAt(img, scale, at, false)
 	case actSaveAs:
-		a.export(img, scale, true)
+		a.exportAt(img, scale, at, true)
 	case actPin:
 		a.pins = append(a.pins, newPin(a, img, at))
 		go a.record(a.history.reserve(img, scale), img, nil)
@@ -541,6 +564,10 @@ func (a *app) saveOnMain(img *image.RGBA) { a.export(img, 1, true) }
 
 // Snapshot format, scale and template before showing a modeless panel.
 func (a *app) export(img *image.RGBA, scale float64, ask bool) {
+	a.exportAt(img, scale, mygo.Rectangle{}, ask)
+}
+
+func (a *app) exportAt(img *image.RGBA, scale float64, at mygo.Rectangle, ask bool) {
 	if h, ok := a.saves[img]; ask && ok {
 		if h != nil {
 			h.focus()
@@ -558,7 +585,7 @@ func (a *app) export(img *image.RGBA, scale float64, ask bool) {
 	dir := cfg.saveDir()
 	save := func(chosen string) {
 		e := a.history.reserve(img, scale)
-		go a.writeScreenshot(img, e, opt, dir, name, chosen)
+		go a.writeScreenshot(img, e, opt, dir, name, chosen, at, !ask)
 	}
 	if !ask {
 		save("")
@@ -616,7 +643,7 @@ func (a *app) onMain(fn func()) {
 	mygo.RunOnMain(fn)
 }
 
-func (a *app) writeScreenshot(img *image.RGBA, e historyEntry, opt exportOptions, dir, name, chosen string) {
+func (a *app) writeScreenshot(img *image.RGBA, e historyEntry, opt exportOptions, dir, name, chosen string, at mygo.Rectangle, quickAccess bool) {
 	data, ext, err := encodeImage(img, opt)
 	if err != nil {
 		a.fail("保存失败", err)
@@ -632,6 +659,9 @@ func (a *app) writeScreenshot(img *image.RGBA, e historyEntry, opt exportOptions
 		data = nil
 	}
 	a.record(e, img, data)
+	if quickAccess {
+		a.presentQuickAccess(img, opt.DisplayScale, at, path, e.id)
+	}
 }
 
 func (a *app) saved(path string) {

@@ -25,10 +25,11 @@ type toastReq struct {
 }
 
 type toastHUD struct {
-	win    *mygo.Window
-	req    toastReq
-	timer  *time.Timer
-	closed bool
+	win         *mygo.Window
+	req         toastReq
+	timer       *time.Timer
+	closed      bool
+	avoidBounds func() mygo.Rectangle
 }
 
 func (a *app) toast(req toastReq) {
@@ -59,12 +60,49 @@ func (r toastReq) bounds(area mygo.Rectangle) mygo.Rectangle {
 	return mygo.Rectangle{X: area.X + (area.Width-w)/2, Y: area.Y + max(0, area.Height-h-48), Width: w, Height: h}
 }
 
+func rectsOverlap(a, b mygo.Rectangle) bool {
+	return a.Width > 0 && a.Height > 0 && b.Width > 0 && b.Height > 0 &&
+		a.X < b.X+b.Width && a.X+a.Width > b.X &&
+		a.Y < b.Y+b.Height && a.Y+a.Height > b.Y
+}
+
+// boundsAvoiding places the toast HUD while lifting it above an active Quick
+// Access card on the same display so the two bottom floating panels never
+// overlap or compete visually.
+func (r toastReq) boundsAvoiding(area, avoid mygo.Rectangle) mygo.Rectangle {
+	b := r.bounds(area)
+	if avoid.Width <= 0 || avoid.Height <= 0 || !rectsOverlap(area, avoid) {
+		return b
+	}
+	targetY := max(area.Y+16, avoid.Y-b.Height-12)
+	if targetY < b.Y {
+		b.Y = targetY
+	}
+	return b
+}
+
+func (n *toastHUD) currentAvoid() mygo.Rectangle {
+	if n.avoidBounds == nil {
+		return mygo.Rectangle{}
+	}
+	return n.avoidBounds()
+}
+
+func (n *toastHUD) reposition() {
+	if n.closed || n.req.Text == "" || n.win == nil || n.win.IsDestroyed() {
+		return
+	}
+	area := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint()).WorkArea
+	n.win.SetBounds(n.req.boundsAvoiding(area, n.currentAvoid()))
+}
+
 func (n *toastHUD) show(req toastReq) {
 	if n.closed {
 		return
 	}
 	n.req = req
-	b := req.bounds(mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint()).WorkArea)
+	area := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint()).WorkArea
+	b := req.boundsAvoiding(area, n.currentAvoid())
 	if n.win == nil || n.win.IsDestroyed() {
 		n.win = mygo.NewWindow(mygo.WindowOptions{Title: "InfiShot", X: b.X, Y: b.Y, Width: b.Width, Height: b.Height,
 			Panel: true, Frameless: true, AlwaysOnTop: true, Hidden: true, CornerRadius: 10,

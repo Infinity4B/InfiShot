@@ -23,7 +23,7 @@ func (r *testRegistrar) Unregister(acc string) { r.calls = append(r.calls, "-"+a
 
 func testShortcuts(r *testRegistrar) *shortcutManager {
 	m := newShortcutManager(r, map[string]func(){"captureShortcut": func() {}, "ocrShortcut": func() {}, "pinClipboardShortcut": func() {}})
-	m.system = func() map[hotKey]bool { return nil }
+	m.system = func() map[hotKey]string { return nil }
 	m.probe = func(hotKey) error { return nil }
 	return m
 }
@@ -111,7 +111,7 @@ func TestShortcutPriority(t *testing.T) {
 	}
 	key, _ := parseHotKey("Cmd+Ctrl+A")
 	var reads, probes int
-	m.system = func() map[hotKey]bool { reads++; return map[hotKey]bool{key: true} }
+	m.system = func() map[hotKey]string { reads++; return map[hotKey]string{key: "聚焦搜索"} }
 	m.probe = func(hotKey) error { probes++; return errExclusive }
 	if m.CheckAccelerator("ocrShortcut", cfg.CaptureShortcut).state != conflictInternal || reads != 0 {
 		t.Fatal(reads)
@@ -121,10 +121,10 @@ func TestShortcutPriority(t *testing.T) {
 	cfg.PinClipboardShortcut = ""
 	m.Reconcile(cfg)
 	m.Resume()
-	if m.status["captureShortcut"].state != conflictSystem || probes != 0 {
+	if st := m.status["captureShortcut"]; st.state != conflictSystem || st.detail != "macOS 已占用（聚焦搜索）" || probes != 0 {
 		t.Fatal(m.status)
 	}
-	m.system = func() map[hotKey]bool { return nil }
+	m.system = func() map[hotKey]string { return nil }
 	m.Reconcile(cfg)
 	if m.status["captureShortcut"].state != conflictExclusive || probes != 1 {
 		t.Fatal(m.status)
@@ -134,5 +134,115 @@ func TestShortcutPriority(t *testing.T) {
 	m.Reconcile(cfg)
 	if m.status["captureShortcut"].state != registerError || len(m.registered) > 0 {
 		t.Fatal(m.status)
+	}
+}
+
+func TestSymbolicHotKeyNameMapping(t *testing.T) {
+	want := map[int]string{
+		28:  "系统截屏（全屏保存）",
+		29:  "系统截屏（全屏复制）",
+		30:  "系统截屏（选区保存）",
+		31:  "系统截屏（选区复制）",
+		32:  "调度中心",
+		36:  "显示桌面",
+		60:  "切换上一个输入源",
+		61:  "切换输入源菜单",
+		64:  "聚焦搜索",
+		65:  "访达搜索窗口",
+		184: "系统截屏与录屏选项",
+	}
+	for id, name := range want {
+		if got := symbolicHotKeyName(id); got != name {
+			t.Errorf("symbolicHotKeyName(%d) = %q, want %q", id, got, name)
+		}
+	}
+	if got := symbolicHotKeyName(99999); got != "" {
+		t.Errorf("unknown id mapped to %q, want empty", got)
+	}
+	// Default system chord lookup also resolves cleanly.
+	k, _ := parseHotKey("Cmd+Space")
+	if got := defaultSystemHotKeyName(k); got != "聚焦搜索" {
+		t.Errorf("defaultSystemHotKeyName(Cmd+Space) = %q, want 聚焦搜索", got)
+	}
+	k4, _ := parseHotKey("Cmd+Shift+4")
+	if got := defaultSystemHotKeyName(k4); got != "系统截屏（选区保存）" {
+		t.Errorf("defaultSystemHotKeyName(Cmd+Shift+4) = %q, want 系统截屏（选区保存）", got)
+	}
+}
+
+func TestShortcutPresetsValidAndZeroInternalConflict(t *testing.T) {
+	if len(shortcutPresets) < 3 {
+		t.Fatalf("expected at least 3 presets, got %d", len(shortcutPresets))
+	}
+	for _, preset := range shortcutPresets {
+		t.Run(preset.id, func(t *testing.T) {
+			cfg := defaultConfig()
+			if !applyShortcutPreset(&cfg, preset.name) {
+				t.Fatalf("applyShortcutPreset(%q) returned false", preset.name)
+			}
+			seen := map[hotKey]string{}
+			for _, s := range shortcutSpecs {
+				acc := *s.field(&cfg)
+				if acc == "" {
+					continue
+				}
+				k, err := parseHotKey(acc)
+				if err != nil {
+					t.Fatalf("preset %q %s (%q) invalid: %v", preset.name, s.id, acc, err)
+				}
+				if prev, dup := seen[k]; dup {
+					t.Fatalf("preset %q internal conflict between %s and %s (%q)", preset.name, prev, s.id, acc)
+				}
+				seen[k] = s.id
+				if sysName := defaultSystemHotKeyName(k); sysName != "" {
+					t.Fatalf("preset %q %s (%q) collides with default macOS shortcut %q", preset.name, s.id, acc, sysName)
+				}
+			}
+
+			r := &testRegistrar{}
+			m := newShortcutManager(r, map[string]func(){
+				"captureShortcut":      func() {},
+				"ocrShortcut":          func() {},
+				"pinClipboardShortcut": func() {},
+				"fullscreenShortcut":   func() {},
+				"lastRegionShortcut":   func() {},
+				"delayCaptureShortcut": func() {},
+				"togglePinsShortcut":   func() {},
+			})
+			m.system = func() map[hotKey]string { return nil }
+			m.probe = func(hotKey) error { return nil }
+			m.Reconcile(cfg)
+			for _, s := range shortcutSpecs {
+				st := m.status[s.id]
+				if st.state != shortcutOK && st.state != shortcutEmpty {
+					t.Fatalf("preset %q %s reconcile status = %+v", preset.name, s.id, st)
+				}
+			}
+		})
+	}
+}
+
+func TestShortcutRecheck(t *testing.T) {
+	r := &testRegistrar{}
+	m := testShortcuts(r)
+	cfg := defaultConfig()
+	m.Reconcile(cfg)
+	if m.status["captureShortcut"].state != shortcutOK {
+		t.Fatalf("initial status = %+v", m.status["captureShortcut"])
+	}
+
+	// Simulate a system shortcut later grabbing Cmd+Ctrl+A.
+	k, _ := parseHotKey(cfg.CaptureShortcut)
+	m.system = func() map[hotKey]string { return map[hotKey]string{k: "系统截屏（选区保存）"} }
+	m.Recheck()
+	if st := m.status["captureShortcut"]; st.state != conflictSystem || st.detail != "macOS 已占用（系统截屏（选区保存））" {
+		t.Fatalf("after Recheck status = %+v", st)
+	}
+
+	// System releases it -> Recheck recovers registration.
+	m.system = func() map[hotKey]string { return nil }
+	m.Recheck()
+	if st := m.status["captureShortcut"]; st.state != shortcutOK || m.registered["captureShortcut"] != cfg.CaptureShortcut {
+		t.Fatalf("after recovery Recheck status = %+v, registered=%v", st, m.registered)
 	}
 }
