@@ -140,13 +140,13 @@ func (w *welcome) view(c *ui.Context) {
 			}
 			ui.Text(c, msg).FontSize(13).TextColor(t.TextMuted).Wrap()
 		} else {
-			cfg := w.a.cfg
+			cfg := w.a.configSnapshot()
 			ui.Column(c).Gap(8).Children(func() {
 				ui.Text(c, "InfiShot 常驻在菜单栏，用快捷键开始：").FontSize(13).TextColor(t.TextMuted)
 				for _, s := range []struct{ acc, what string }{
 					{cfg.CaptureShortcut, "截图，可以标注、贴图、保存"},
 					{cfg.OCRShortcut, "截图并识别文字"},
-					{cfg.PinShortcut, "把剪贴板中的图片贴到屏幕上"},
+					{cfg.PinClipboardShortcut, "把剪贴板中的图片贴到屏幕上"},
 				} {
 					if s.acc == "" {
 						continue
