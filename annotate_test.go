@@ -605,3 +605,97 @@ func TestAnnotatedPhysicalSaveCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestAnnotationInputCommands(t *testing.T) {
+	o, tt := selected(t)
+
+	// Draw rectangle, then undo/redo via macOS Edit menu InputCommand pipeline.
+	tt.KeyAt(0, ui.KeyR)
+	tt.Press(120, 120)
+	tt.Move(180, 170)
+	tt.Release(180, 170)
+	if len(o.shapes) != 1 || o.shapes[0].box() != (rect{120, 120, 60, 50}) {
+		t.Fatalf("drawn shape = %+v", o.shapes)
+	}
+
+	tt.Command("undo")
+	if len(o.shapes) != 0 {
+		t.Fatalf("InputCommand undo left %d shapes", len(o.shapes))
+	}
+	tt.Command("redo")
+	if len(o.shapes) != 1 || o.shapes[0].box() != (rect{120, 120, 60, 50}) {
+		t.Fatalf("InputCommand redo = %+v", o.shapes)
+	}
+
+	// Switch to selection mode: select shape, move it, resize via SE handle, change color & width.
+	tt.KeyAt(0, ui.KeyR)
+	tt.Press(150, 145)
+	tt.Move(165, 155)
+	tt.Release(165, 155)
+	if o.selected() == nil || o.selected().box() != (rect{135, 130, 60, 50}) {
+		t.Fatalf("moved shape = %+v", o.selected())
+	}
+	tt.Command("undo")
+	if o.selected() == nil || o.selected().box() != (rect{120, 120, 60, 50}) {
+		t.Fatalf("undo move = %+v", o.selected())
+	}
+	tt.Command("redo")
+	if o.selected() == nil || o.selected().box() != (rect{135, 130, 60, 50}) {
+		t.Fatalf("redo move = %+v", o.selected())
+	}
+
+	// Drag SE handle from (195, 180) to (225, 200).
+	tt.Press(195, 180)
+	tt.Move(225, 200)
+	tt.Release(225, 200)
+	if o.selected().box() != (rect{135, 130, 90, 70}) {
+		t.Fatalf("resized shape = %+v", o.selected().box())
+	}
+	tt.Command("undo")
+	if o.selected().box() != (rect{135, 130, 60, 50}) {
+		t.Fatalf("undo resize = %+v", o.selected().box())
+	}
+	tt.Command("redo")
+	if o.selected().box() != (rect{135, 130, 90, 70}) {
+		t.Fatalf("redo resize = %+v", o.selected().box())
+	}
+
+	// Change color and stroke width via toolbar buttons, then undo/redo via InputCommand.
+	origColor, origSize := o.selected().color, o.selected().size
+	if err := tt.Click("颜色 4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("粗"); err != nil {
+		t.Fatal(err)
+	}
+	if o.selected().color != palette[3] || o.selected().size != sizes[toolRect][2] {
+		t.Fatalf("restyled = %+v", o.selected())
+	}
+	tt.Command("undo")
+	if o.selected().size != origSize || o.selected().color != palette[3] {
+		t.Fatalf("undo width = %+v", o.selected())
+	}
+	tt.Command("undo")
+	if o.selected().color != origColor {
+		t.Fatalf("undo color = %+v", o.selected())
+	}
+	tt.Command("redo")
+	tt.Command("redo")
+	if o.selected().color != palette[3] || o.selected().size != sizes[toolRect][2] {
+		t.Fatalf("redo style = %+v", o.selected())
+	}
+
+	// Copy and paste / pasteAndMatchStyle selected vector without closing overlay.
+	tt.Command("copy")
+	if o.done || o.clipboard == nil || o.clipboard.id != o.selectedID {
+		t.Fatalf("vector copy: done=%v clip=%+v", o.done, o.clipboard)
+	}
+	tt.Command("paste")
+	if o.done || len(o.shapes) != 2 || o.shapes[1].id == o.shapes[0].id {
+		t.Fatalf("vector paste: done=%v shapes=%+v", o.done, o.shapes)
+	}
+	tt.Command("pasteAndMatchStyle")
+	if o.done || len(o.shapes) != 3 || o.shapes[2].id == o.shapes[1].id {
+		t.Fatalf("vector pasteAndMatchStyle: done=%v shapes=%+v", o.done, o.shapes)
+	}
+}

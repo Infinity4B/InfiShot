@@ -342,3 +342,357 @@ func TestPinHideCancelsOnlyActiveGesture(t *testing.T) {
 		t.Fatal("stale tray state")
 	}
 }
+
+func TestPinAnnotateInputCommands(t *testing.T) {
+	img := pinImage(300, 200)
+	invalidations := 0
+	p := &pin{
+		a:    &app{},
+		mode: pinAnnotate,
+		img:  img,
+		bmp:  ui.NewBitmap(img),
+		bar:  &pinToolbar{win: &mygo.Window{}, visible: true, onInvalidate: func() { invalidations++ }},
+	}
+	p.edit.canvas = newAnnotationCanvas(img, 2, rect{W: 150, H: 100})
+	a := &p.edit.canvas
+	a.tool = toolRect
+
+	v := ui.NewTester(p.view, 150, 100)
+	barTester := ui.NewTester(p.toolbarView, 540, 72)
+	if _, ok := barTester.Find("撤销 (⌘Z)"); !ok {
+		t.Fatalf("missing undo tooltip with shortcut: %q", barTester.Texts())
+	}
+	if _, ok := barTester.Find("重做 (⇧⌘Z)"); !ok {
+		t.Fatalf("missing redo tooltip with shortcut: %q", barTester.Texts())
+	}
+
+	// Draw a shape.
+	v.Press(10, 10)
+	v.Move(70, 50)
+	v.Release(70, 50)
+	if len(a.shapes) != 1 {
+		t.Fatalf("expected 1 shape, got %d", len(a.shapes))
+	}
+
+	// Select shape and restyle it.
+	a.pick(toolNone)
+	v.ClickAt(40, 30)
+	if a.selected() == nil {
+		t.Fatal("failed to select pin annotation shape")
+	}
+	a.style(3, 2, false)
+	if a.selected().color != palette[3] || a.selected().size != sizes[toolRect][2] {
+		t.Fatalf("restyled = %+v", a.selected())
+	}
+
+	// InputCommand undo/redo must update canvas and invalidate external toolbar.
+	before := invalidations
+	v.Command("undo")
+	if a.selected().color != palette[0] || invalidations <= before {
+		t.Fatalf("pin undo failed: shape=%+v invalidations=%d->%d", a.selected(), before, invalidations)
+	}
+	before = invalidations
+	v.Command("redo")
+	if a.selected().color != palette[3] || invalidations <= before {
+		t.Fatalf("pin redo failed: shape=%+v invalidations=%d->%d", a.selected(), before, invalidations)
+	}
+
+	// InputCommand copy/paste/pasteAndMatchStyle.
+	before = invalidations
+	v.Command("copy")
+	if a.clipboard == nil || invalidations <= before {
+		t.Fatalf("pin copy failed: clip=%+v invalidations=%d->%d", a.clipboard, before, invalidations)
+	}
+	before = invalidations
+	v.Command("paste")
+	if len(a.shapes) != 2 || invalidations <= before {
+		t.Fatalf("pin paste failed: shapes=%d invalidations=%d->%d", len(a.shapes), before, invalidations)
+	}
+	before = invalidations
+	v.Command("pasteAndMatchStyle")
+	if len(a.shapes) != 3 || invalidations <= before {
+		t.Fatalf("pin pasteAndMatchStyle failed: shapes=%d invalidations=%d->%d", len(a.shapes), before, invalidations)
+	}
+
+	// External toolbar reflects undo enabled and clicking it undoes the last paste.
+	barTester.Frame()
+	if err := barTester.Click("撤销 (⌘Z)"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.shapes) != 2 {
+		t.Fatalf("toolbar undo left %d shapes", len(a.shapes))
+	}
+}
+
+func TestPinAnnotateTextEditingInputCommandGuard(t *testing.T) {
+	img := pinImage(300, 160)
+	p := &pin{
+		a:    &app{},
+		mode: pinAnnotate,
+		img:  img,
+		bmp:  ui.NewBitmap(img),
+		bar:  &pinToolbar{win: &mygo.Window{}, visible: true},
+	}
+	p.edit.canvas = newAnnotationCanvas(img, 2, rect{W: 150, H: 80})
+	a := &p.edit.canvas
+	a.tool = toolRect
+
+	v := ui.NewTester(p.view, 150, 80)
+	v.Press(10, 10)
+	v.Release(60, 40)
+	if len(a.shapes) != 1 {
+		t.Fatalf("expected 1 rect, got %d", len(a.shapes))
+	}
+
+	a.pick(toolText)
+	v.ClickAt(20, 50)
+	if a.editing == nil {
+		t.Fatal("pin text input did not start")
+	}
+	v.Type("abc")
+	v.Advance(2 * time.Second)
+	v.Type("def")
+	v.Command("undo")
+	if a.editing == nil || len(a.shapes) != 1 || a.editText != "abc" {
+		t.Fatalf("pin text undo disturbed canvas: editing=%v shapes=%d text=%q", a.editing, len(a.shapes), a.editText)
+	}
+	// Commit text, then InputCommand undo removes the text shape.
+	v.Key(0, ui.KeyEnter)
+	if a.editing != nil || len(a.shapes) != 2 {
+		t.Fatalf("pin text commit: editing=%v shapes=%d", a.editing, len(a.shapes))
+	}
+	v.Command("undo")
+	if len(a.shapes) != 1 {
+		t.Fatalf("undo committed pin text left %d shapes", len(a.shapes))
+	}
+}
+
+func TestPinToolbarFocusReturnAndGuards(t *testing.T) {
+	img := pinImage(200, 100)
+	focusCount := 0
+	ocrCalls := 0
+	p := &pin{
+		a: &app{
+			openOCR: func(*image.RGBA, mygo.Rectangle, *ocrOutcome) { ocrCalls++ },
+			useFn:   func(action, *image.RGBA, mygo.Rectangle, bool, float64) {},
+		},
+		win:     &mygo.Window{},
+		img:     img,
+		bmp:     ui.NewBitmap(img),
+		mode:    pinAnnotate,
+		bar:     &pinToolbar{win: &mygo.Window{}, visible: true},
+		focusFn: func() { focusCount++ },
+	}
+	p.edit.canvas = newAnnotationCanvas(img, 2, rect{W: 100, H: 50})
+	a := &p.edit.canvas
+
+	bar := ui.NewTester(p.toolbarView, 560, 72)
+
+	// 1. Clicking disabled button ("撤销 (⌘Z)") returns focus to pin window.
+	before := focusCount
+	undoRect, ok := bar.Find("撤销 (⌘Z)")
+	if !ok {
+		t.Fatal("missing undo button")
+	}
+	bar.ClickAt(undoRect.X+undoRect.W/2, undoRect.Y+undoRect.H/2)
+	if focusCount != before+1 {
+		t.Fatalf("disabled button click focusCount=%d, want %d", focusCount, before+1)
+	}
+
+	// 2. Clicking blank space in toolbar returns focus to pin window.
+	before = focusCount
+	bar.ClickAt(2, 2)
+	if focusCount != before+1 {
+		t.Fatalf("blank area click focusCount=%d, want %d", focusCount, before+1)
+	}
+
+	// 3. Press button, drag outside toolbar, and release (run == nil) returns focus.
+	before = focusCount
+	rectBtn, ok := bar.Find("矩形 (R)")
+	if !ok {
+		t.Fatal("missing rect button")
+	}
+	bar.Press(rectBtn.X+rectBtn.W/2, rectBtn.Y+rectBtn.H/2)
+	bar.Move(600, 100)
+	bar.Release(600, 100)
+	if focusCount != before+1 {
+		t.Fatalf("press-drag-out release focusCount=%d, want %d", focusCount, before+1)
+	}
+
+	// 4. While editing text on the pin, clicking toolbar color/blank must NOT refocus pin (preserves IME).
+	a.pick(toolText)
+	a.HandlePointer(ui.InputEvent{Kind: ui.InputPointerDown, X: 20, Y: 20})
+	if a.editing == nil {
+		t.Fatal("expected editing state")
+	}
+	before = focusCount
+	if err := bar.Click("颜色 2"); err != nil {
+		t.Fatal(err)
+	}
+	bar.ClickAt(2, 2)
+	if focusCount != before {
+		t.Fatalf("toolbar interaction during text editing called Focus (%d -> %d)", before, focusCount)
+	}
+	a.editing = nil
+
+	// 5. pinView toolbar actions: normal button returns focus; grip drag returns focus; OCR/ghost/close do not.
+	p.mode = pinView
+	viewBar := ui.NewTester(p.toolbarView, 360, 40)
+	before = focusCount
+	if err := viewBar.Click("水平翻转 (F)"); err != nil {
+		t.Fatal(err)
+	}
+	if focusCount != before+1 {
+		t.Fatalf("pinView flip button focusCount=%d, want %d", focusCount, before+1)
+	}
+
+	// Grip drag ends with InputPointerUp and returns focus.
+	p.a.cursorFn = func() mygo.Point { return mygo.Point{X: 10, Y: 10} }
+	before = focusCount
+	viewBar.Press(16, 20)
+	viewBar.Release(16, 20)
+	if focusCount != before+1 {
+		t.Fatalf("gripInput release focusCount=%d, want %d", focusCount, before+1)
+	}
+
+	// OCR button opens OCR window without stealing focus back to pin.
+	before = focusCount
+	if err := viewBar.Click("识别文字"); err != nil {
+		t.Fatal(err)
+	}
+	if ocrCalls != 1 || focusCount != before {
+		t.Fatalf("OCR click: ocrCalls=%d focusCount=%d->%d", ocrCalls, before, focusCount)
+	}
+
+	// Ghost button enters ghost mode without refocusing pin.
+	before = focusCount
+	if err := viewBar.Click("鼠标穿透 (⌘G) · 从托盘恢复"); err != nil {
+		t.Fatal(err)
+	}
+	if !p.ghost || focusCount != before {
+		t.Fatalf("ghost click: ghost=%v focusCount=%d->%d", p.ghost, before, focusCount)
+	}
+	p.ghost = false
+	p.bar.visible = true
+	viewBar.Frame()
+
+	// Close button closes without refocusing pin.
+	before = focusCount
+	if err := viewBar.Click("关闭"); err != nil {
+		t.Fatal(err)
+	}
+	if focusCount != before {
+		t.Fatalf("close click refocused pin: %d->%d", before, focusCount)
+	}
+}
+
+func TestToggleAllPinsVisibleRestoresEditToolbarAndFocus(t *testing.T) {
+	editFocus := 0
+	viewFocus := 0
+	editPin := &pin{
+		win:     &mygo.Window{},
+		mode:    pinAnnotate,
+		bar:     &pinToolbar{win: &mygo.Window{}, visible: true},
+		focusFn: func() { editFocus++ },
+	}
+	viewPin := &pin{
+		win:     &mygo.Window{},
+		mode:    pinView,
+		bar:     &pinToolbar{win: &mygo.Window{}, visible: false},
+		focusFn: func() { viewFocus++ },
+	}
+	a := &app{pins: []*pin{editPin, viewPin}}
+	editPin.a, viewPin.a = a, a
+
+	// Hide all pins.
+	a.toggleAllPinsVisible()
+	if !editPin.hidden || editPin.bar.visible || !viewPin.hidden {
+		t.Fatalf("hide failed: edit=(hidden=%v bar=%v) view=(hidden=%v)", editPin.hidden, editPin.bar.visible, viewPin.hidden)
+	}
+
+	// Restore all pins: edit-mode pin must restore its toolbar and regain focus.
+	a.toggleAllPinsVisible()
+	if editPin.hidden || !editPin.bar.visible || editFocus != 1 {
+		t.Fatalf("restore edit pin: hidden=%v bar=%v focus=%d", editPin.hidden, editPin.bar.visible, editFocus)
+	}
+	if viewPin.hidden || viewPin.bar.visible || viewFocus != 0 {
+		t.Fatalf("restore view pin: hidden=%v bar=%v focus=%d", viewPin.hidden, viewPin.bar.visible, viewFocus)
+	}
+}
+
+func TestPinViewZoomShortcuts(t *testing.T) {
+	img := pinImage(200, 100)
+	p := &pin{
+		a:       &app{},
+		win:     &mygo.Window{},
+		img:     img,
+		bmp:     ui.NewBitmap(img),
+		w:       100,
+		h:       50,
+		zoom:    1,
+		opacity: 1,
+		mode:    pinView,
+	}
+	v := ui.NewTester(p.view, 100, 50)
+
+	v.Key(ui.Cmd, ui.KeyEqual)
+	if math.Abs(p.zoom-1.25) > 0.001 {
+		t.Fatalf("Cmd+= zoom = %v, want 1.25", p.zoom)
+	}
+	v.Key(ui.Cmd, ui.KeyMinus)
+	if p.zoom != 1 {
+		t.Fatalf("Cmd+- zoom = %v, want 1", p.zoom)
+	}
+	v.Key(ui.Cmd, ui.KeyMinus)
+	if math.Abs(p.zoom-0.8) > 0.001 {
+		t.Fatalf("second Cmd+- zoom = %v, want 0.8", p.zoom)
+	}
+	v.Key(ui.Cmd, ui.Key0)
+	if p.zoom != 1 {
+		t.Fatalf("Cmd+0 zoom = %v, want 1", p.zoom)
+	}
+}
+
+func TestAppMenuRoles(t *testing.T) {
+	m := appMenu()
+	if m == nil {
+		t.Fatal("appMenu returned nil")
+	}
+	var topRoles []mygo.MenuRole
+	var allRoles []mygo.MenuRole
+	var walk func(items []*mygo.MenuItem)
+	walk = func(items []*mygo.MenuItem) {
+		for _, it := range items {
+			if it.Role != "" {
+				allRoles = append(allRoles, it.Role)
+			}
+			if len(it.Submenu) > 0 {
+				walk(it.Submenu)
+			}
+		}
+	}
+	for _, it := range m.Items() {
+		topRoles = append(topRoles, it.Role)
+	}
+	walk(m.Items())
+
+	if !slices.Contains(topRoles, mygo.RoleEditMenu) {
+		t.Fatalf("appMenu missing RoleEditMenu: %v", topRoles)
+	}
+	for _, forbidden := range []mygo.MenuRole{
+		mygo.RoleViewMenu, mygo.RoleFileMenu, mygo.RoleWindowMenu,
+		mygo.RoleQuit, mygo.RoleHide, mygo.RoleHideOthers, mygo.RoleClose,
+		mygo.RoleResetZoom, mygo.RoleZoomIn, mygo.RoleZoomOut, mygo.RoleReload,
+	} {
+		if slices.Contains(allRoles, forbidden) {
+			t.Fatalf("appMenu must not contain %q, got %v", forbidden, allRoles)
+		}
+	}
+	for _, required := range []mygo.MenuRole{
+		mygo.RoleUndo, mygo.RoleRedo, mygo.RoleCopy, mygo.RolePaste, mygo.RoleSelectAll,
+	} {
+		if !slices.Contains(allRoles, required) {
+			t.Fatalf("appMenu missing edit role %q: %v", required, allRoles)
+		}
+	}
+}

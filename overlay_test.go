@@ -524,3 +524,150 @@ func TestOverlayMagnifierRelativeInfoAndHintBar(t *testing.T) {
 		t.Fatalf("expected hint bar at top to avoid bottom selection, got %+v (visible=%v)", box, visible)
 	}
 }
+
+func TestOverlayInputCommandCopyFallback(t *testing.T) {
+	// Freshly made selection with no tool chosen: InputCommand "copy" falls back to actCopy.
+	o, tt := selected(t)
+	var gotAction action
+	calls := 0
+	o.a.useFn = func(act action, _ *image.RGBA, _ mygo.Rectangle, _ bool, _ float64) {
+		gotAction = act
+		calls++
+	}
+	tt.Command("copy")
+	if calls != 1 || gotAction != actCopy || !o.done {
+		t.Fatalf("copy fallback without tool: calls=%d act=%v done=%v", calls, gotAction, o.done)
+	}
+
+	// With a shape drawn but not selected (drawing tool active): InputCommand "copy" also copies screenshot.
+	o2, tt2 := selected(t)
+	calls = 0
+	o2.a.useFn = func(act action, _ *image.RGBA, _ mygo.Rectangle, _ bool, _ float64) {
+		gotAction = act
+		calls++
+	}
+	tt2.KeyAt(0, ui.KeyR)
+	tt2.Press(120, 120)
+	tt2.Release(180, 170)
+	if o2.selected() != nil || len(o2.shapes) != 1 {
+		t.Fatalf("expected unselected drawn shape, selected=%v len=%d", o2.selected(), len(o2.shapes))
+	}
+	tt2.Command("copy")
+	if calls != 1 || gotAction != actCopy || !o2.done {
+		t.Fatalf("copy fallback with unselected shape: calls=%d act=%v done=%v", calls, gotAction, o2.done)
+	}
+}
+
+func TestOverlayInputCommandAfterToolbarControls(t *testing.T) {
+	o, tt := selected(t)
+	// Click tool button, color swatch, draw shape, interact with blur slider & button, then undo via InputCommand.
+	if err := tt.Click("矩形 (R)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("颜色 3"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Press(120, 120)
+	tt.Release(180, 160)
+	if len(o.shapes) != 1 {
+		t.Fatalf("expected 1 rect, got %d", len(o.shapes))
+	}
+
+	// Switch to blur tool and interact with the StepSlider ("强度").
+	if err := tt.Click("高斯模糊 (B)"); err != nil {
+		t.Fatal(err)
+	}
+	sliderRect, ok := tt.Find("强度")
+	if !ok {
+		t.Fatal("missing blur strength slider")
+	}
+	tt.ClickAt(sliderRect.X+sliderRect.W-4, sliderRect.Y+sliderRect.H/2)
+	tt.Press(130, 130)
+	tt.Release(200, 180)
+	if len(o.shapes) != 2 {
+		t.Fatalf("expected 2 shapes, got %d", len(o.shapes))
+	}
+	// Click toolbar button/slider again, then trigger InputCommand undo.
+	tt.ClickAt(sliderRect.X+4, sliderRect.Y+sliderRect.H/2)
+	tt.Command("undo")
+	if len(o.shapes) != 1 {
+		t.Fatalf("undo after slider interaction left %d shapes", len(o.shapes))
+	}
+	if err := tt.Click("矩形 (R)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("颜色 2"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Command("undo")
+	if len(o.shapes) != 0 {
+		t.Fatalf("undo after color swatch left %d shapes", len(o.shapes))
+	}
+}
+
+func TestOverlayInputCommandTextEditingAndGuards(t *testing.T) {
+	o, tt := selected(t)
+	// Draw a rectangle first so we can verify text-mode undo does not delete it.
+	tt.KeyAt(0, ui.KeyR)
+	tt.Press(120, 120)
+	tt.Release(180, 160)
+	if len(o.shapes) != 1 {
+		t.Fatalf("expected 1 rect, got %d", len(o.shapes))
+	}
+
+	// Enter text input mode.
+	tt.KeyAt(0, ui.KeyT)
+	tt.ClickAt(130, 180)
+	if o.editing == nil {
+		t.Fatal("text input not started")
+	}
+	tt.Type("Hello")
+	tt.Advance(2 * time.Second)
+	tt.Type(" World")
+	if o.editText != "Hello World" {
+		t.Fatalf("editText = %q", o.editText)
+	}
+	// InputCommand "undo" while editing must only undo TextInputBase content, not the rectangle.
+	tt.Command("undo")
+	if o.editing == nil || len(o.shapes) != 1 {
+		t.Fatalf("text undo touched canvas: editing=%v shapes=%d", o.editing, len(o.shapes))
+	}
+	if o.editText != "Hello" {
+		t.Fatalf("text undo editText = %q, want %q", o.editText, "Hello")
+	}
+	// Direct call guard check: overlay.input must not swallow InputCommand while editing.
+	if o.input(ui.InputEvent{Kind: ui.InputCommand, Text: "undo"}) {
+		t.Fatal("overlay.input ate InputCommand while editing text")
+	}
+
+	// Commit text, then InputCommand "undo" removes the committed text shape.
+	tt.Key(0, ui.KeyEnter)
+	if o.editing != nil || len(o.shapes) != 2 || o.shapes[1].text != "Hello" {
+		t.Fatalf("committed text: editing=%v shapes=%+v", o.editing, o.shapes)
+	}
+	tt.Command("undo")
+	if len(o.shapes) != 1 {
+		t.Fatalf("undo committed text left %d shapes", len(o.shapes))
+	}
+
+	// Guard: redacting == true blocks InputCommand "undo".
+	o.redacting = true
+	tt.Command("undo")
+	if len(o.shapes) != 1 {
+		t.Fatalf("undo ran while redacting: shapes=%d", len(o.shapes))
+	}
+	o.redacting = false
+
+	// Guard: busy() == true (actively drawing) blocks InputCommand "undo".
+	tt.KeyAt(0, ui.KeyR)
+	tt.Press(130, 130)
+	tt.Move(170, 170)
+	if !o.busy() {
+		t.Fatal("expected overlay canvas busy during drag")
+	}
+	tt.Command("undo")
+	if len(o.shapes) != 1 || !o.busy() {
+		t.Fatalf("undo disturbed active draw: shapes=%d busy=%v", len(o.shapes), o.busy())
+	}
+	tt.CancelPress()
+}

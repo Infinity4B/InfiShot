@@ -49,7 +49,7 @@ func (p *pin) enterEdit(mode pinMode) {
 	}
 	p.win.Invalidate()
 	p.showToolbar()
-	p.win.Focus()
+	p.focusWindow()
 }
 
 func (p *pin) leaveEdit() {
@@ -58,7 +58,7 @@ func (p *pin) leaveEdit() {
 	p.hideToolbar()
 	if p.win != nil {
 		p.win.Invalidate()
-		p.win.Focus()
+		p.focusWindow()
 	}
 }
 
@@ -144,8 +144,13 @@ func cropPin(img *image.RGBA, sel rect, b mygo.Rectangle) (*image.RGBA, mygo.Rec
 }
 
 func (p *pin) invalidateToolbar() {
-	if p.bar != nil && p.bar.win != nil {
-		p.bar.win.Invalidate()
+	if p.bar != nil {
+		if p.bar.onInvalidate != nil {
+			p.bar.onInvalidate()
+		}
+		if p.bar.win != nil {
+			p.bar.win.Invalidate()
+		}
 	}
 }
 
@@ -202,7 +207,7 @@ func (p *pin) editView(c *ui.Context) {
 func (p *pin) editInput(ev ui.InputEvent) bool {
 	e := &p.edit
 	if p.mode == pinAnnotate {
-		if e.canvas.HandleKey(ev) || e.canvas.HandlePointer(ev) {
+		if e.canvas.HandleCommand(ev) || e.canvas.HandleKey(ev) || e.canvas.HandlePointer(ev) {
 			if ev.Kind != ui.InputPointerMove {
 				p.invalidateToolbar()
 			}

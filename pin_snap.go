@@ -45,8 +45,12 @@ func pinReach(mods ui.Modifiers) int {
 
 func (p *pin) beginMove() {
 	p.dragging = true
-	p.dragFrom = p.a.cursorPoint()
-	p.at0.X, p.at0.Y = p.win.Position()
+	if p.a != nil {
+		p.dragFrom = p.a.cursorPoint()
+	}
+	if p.win != nil && mygo.App.IsReady() {
+		p.at0.X, p.at0.Y = p.win.Position()
+	}
 }
 
 func (p *pin) move(mods ui.Modifiers) {
@@ -67,7 +71,7 @@ func (p *pin) move(mods ui.Modifiers) {
 }
 
 func (p *pin) endMove(cancel bool) {
-	if cancel && p.dragging {
+	if cancel && p.dragging && p.win != nil && mygo.App.IsReady() {
 		p.win.SetPosition(p.at0.X, p.at0.Y)
 		p.syncToolbar()
 	}

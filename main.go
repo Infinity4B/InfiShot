@@ -49,6 +49,7 @@ func main() {
 	}
 	// A menu bar app: no Dock icon, no menu bar of its own.
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+	mygo.App.SetMenu(appMenu())
 	// Closing the last window (a pin, a result) must not quit the app.
 	mygo.App.OnWindowAllClosed(func() {})
 
@@ -65,6 +66,24 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// appMenu installs a minimal macOS application menu that keeps RoleEditMenu
+// (needed by NSSavePanel, ui.TextInputBase, and ui.InputCommand) while
+// omitting File, View, and Window menus so AppKit does not swallow Cmd+W,
+// Cmd+0/=/−, Cmd+R, or Cmd+M before InfiShot's windows see them. The App
+// menu omits Cmd+Q/Cmd+H accelerators to avoid accidental quit/hide during
+// capture or pin editing; quitting remains available from the tray menu.
+func appMenu() *mygo.Menu {
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{
+			Role: mygo.RoleAppMenu,
+			Submenu: []*mygo.MenuItem{
+				{Role: mygo.RoleAbout},
+			},
+		},
+		{Role: mygo.RoleEditMenu},
+	})
 }
 
 // command finds the command among the arguments.

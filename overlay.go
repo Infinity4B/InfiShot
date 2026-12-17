@@ -447,11 +447,26 @@ func (o *overlay) command(ev ui.InputEvent, key ui.Key) bool {
 	return true
 }
 
+func (o *overlay) inputCommand(ev ui.InputEvent) bool {
+	if o.ocrOnly || !o.idle() {
+		return false
+	}
+	if o.has && o.HandleCommand(ev) {
+		o.redactNote = ""
+		return true
+	}
+	if ev.Text == "copy" {
+		o.captureShortcut(actCopy, false)
+		return true
+	}
+	return false
+}
+
 func (o *overlay) input(ev ui.InputEvent) bool {
 	if o.done {
 		return true
 	}
-	if ev.Kind == ui.InputKeyDown || ev.Kind == ui.InputKeyUp {
+	if ev.Kind == ui.InputKeyDown || ev.Kind == ui.InputKeyUp || ev.Kind == ui.InputCommand {
 		if o.editing != nil {
 			return false
 		}
@@ -485,6 +500,12 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 		}
 	}
 	switch ev.Kind {
+	case ui.InputCommand:
+		if !o.shiftDownAt.IsZero() {
+			o.shiftUsedWithOther = true
+		}
+		return o.inputCommand(ev)
+
 	case ui.InputKeyDown:
 		key := annotationKey(ev)
 		if isShiftCode(ev.Code) {
@@ -1187,6 +1208,11 @@ func (o *overlay) renderToolOptions(c *ui.Context, kind tool) {
 // iconButton is a button of the toolbar showing an icon; on is the chosen
 // tool, or the main action.
 func (layout toolbarLayout) iconButton(c *ui.Context, key string, icon *ui.SVG, tip string, on, disabled bool) bool {
+	_, clicked := layout.iconButtonEl(c, key, icon, tip, on, disabled)
+	return clicked
+}
+
+func (layout toolbarLayout) iconButtonEl(c *ui.Context, key string, icon *ui.SVG, tip string, on, disabled bool) (ui.Element, bool) {
 	t := c.Theme()
 	b := ui.ButtonBase(c.Key(key)).Size(layout.buttonWidth, tbButton).Radius(7).Tooltip(tip).Label(tip).Disabled(disabled)
 	fg := t.Text
@@ -1200,7 +1226,7 @@ func (layout toolbarLayout) iconButton(c *ui.Context, key string, icon *ui.SVG, 
 		b.Background(t.SurfaceHover)
 	}
 	b.Children(func() { d := min(18, layout.buttonWidth); ui.Icon(c, icon).Size(d, d).TextColor(fg) })
-	return b.Clicked() && !disabled
+	return b, b.Clicked() && !disabled
 }
 
 // A key arriving just before hover focus changes still targets the screen
