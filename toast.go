@@ -32,6 +32,10 @@ type toastHUD struct {
 }
 
 func (a *app) toast(req toastReq) {
+	if a.toastFn != nil {
+		a.toastFn(req)
+		return
+	}
 	if a.notifyFn != nil {
 		a.notifyFn(req.Text, req.Detail)
 		return

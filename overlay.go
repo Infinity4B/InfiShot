@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -62,6 +64,16 @@ type overlay struct {
 	ptr   ui.Point
 	done  bool
 
+	// Session-only snap toggle (G) and Space panning during handleCreate.
+	snapDisabled bool
+	spacePanning bool
+	spaceAnchor  ui.Point
+
+	// Magnifier color format and short Shift-press detection.
+	colorFmt           colorFormat
+	shiftDownAt        time.Time
+	shiftUsedWithOther bool
+
 	// Annotations.
 	tool     tool
 	color    int // in palette
@@ -98,8 +110,11 @@ func newOverlay(a *app, session *captureSession, d mygo.Display, img *image.RGBA
 			o.windows = append(o.windows, r)
 		}
 	}
-	if a.cfg.Snap {
+	snap := a.configSnapshot().Snap
+	if snap {
 		o.setElements(nil)
+	} else {
+		o.snapDisabled = true
 	}
 	cur := mygo.Screen.CursorScreenPoint()
 	o.ptr = ui.Point{X: float32(cur.X - b.X), Y: float32(cur.Y - b.Y)}
@@ -130,7 +145,7 @@ func newOverlay(a *app, session *captureSession, d mygo.Display, img *image.RGBA
 		o.done = true
 		session.windowClosed(o)
 	})
-	if a.cfg.Snap {
+	if snap {
 		go func() {
 			els := detectElements(img, o.scale)
 			o.win.Update(func() {
@@ -190,6 +205,7 @@ func (o *overlay) view(c *ui.Context) {
 	when := func(ok func() bool, fn func()) func() {
 		return func() {
 			if ok() {
+				o.shiftUsedWithOther = true
 				fn()
 			}
 		}
@@ -219,22 +235,28 @@ func (o *overlay) view(c *ui.Context) {
 		}
 		c.OnShortcut(ui.Cmd, ui.KeyZ, when(o.idle, o.undo))
 
-		// Arrows move the selection a point; with Shift they grow it.
+		// Arrows move the selection 1pt; Shift expands and Option shrinks the
+		// corresponding edge by 1pt.
 		editing := func() bool { return marking() && o.tool == toolNone }
 		for _, k := range []struct {
 			key    ui.Key
 			dx, dy float32
 		}{{ui.KeyLeft, -1, 0}, {ui.KeyRight, 1, 0}, {ui.KeyUp, 0, -1}, {ui.KeyDown, 0, 1}} {
-			c.OnShortcut(0, k.key, when(editing, func() { o.nudge(k.dx, k.dy, false) }))
-			c.OnShortcut(ui.Shift, k.key, when(editing, func() { o.nudge(k.dx, k.dy, true) }))
+			c.OnShortcut(0, k.key, when(editing, func() { o.nudge(k.dx, k.dy, nudgeMove) }))
+			c.OnShortcut(ui.Shift, k.key, when(editing, func() { o.nudge(k.dx, k.dy, nudgeExpand) }))
+			c.OnShortcut(ui.Alt, k.key, when(editing, func() { o.nudge(k.dx, k.dy, nudgeShrink) }))
 		}
 	}
 
 	w, h := c.Size()
-	ui.Box(c).Absolute().Top(0).Left(0).Size(w, h).
+	canvas := ui.Box(c.Key("canvas")).Absolute().Top(0).Left(0).Size(w, h).
+		Focusable().FocusRing(false).
 		Cursor(o.cursor()).
 		Draw(o.paint).
 		HandleInput(o.input)
+	if o.editing == nil {
+		canvas.Focus()
+	}
 	if o.editing != nil {
 		o.textInput(c)
 	}
@@ -301,9 +323,20 @@ func (o *overlay) current() (rect, bool) {
 	case o.has:
 		return o.sel, true
 	case o.grab == handleNone || o.grab == handleCreate:
+		if o.snapDisabled {
+			return rect{}, false
+		}
 		return o.candidate(), true
 	}
 	return rect{}, false
+}
+
+func (o *overlay) toggleSnap() {
+	o.snapDisabled = !o.snapDisabled
+	if !o.snapDisabled && o.snap.x == nil && o.img != nil {
+		o.setElements(o.elements)
+	}
+	o.aim()
 }
 
 func (o *overlay) candidate() rect {
@@ -320,6 +353,9 @@ const elementPad = 6
 // and the display.
 func (o *overlay) chain() []rect {
 	screen := o.bounds()
+	if o.snapDisabled {
+		return []rect{screen}
+	}
 	win := screen
 	for _, w := range o.windows {
 		if w.contains(o.ptr.X, o.ptr.Y) {
@@ -385,6 +421,9 @@ func (o *overlay) scroll(ev ui.InputEvent) {
 }
 
 func (o *overlay) cursor() ui.Cursor {
+	if o.spacePanning {
+		return ui.CursorMove
+	}
 	if o.grab != handleNone {
 		return o.grab.cursor()
 	}
@@ -406,6 +445,23 @@ func (o *overlay) cursor() ui.Cursor {
 	return ui.CursorCrosshair
 }
 
+const shiftTapMaxDuration = 350 * time.Millisecond
+
+func evTime(ev ui.InputEvent) time.Time {
+	if !ev.Time.IsZero() {
+		return ev.Time
+	}
+	return time.Now()
+}
+
+func isShiftCode(code ui.KeyCode) bool {
+	return code == ui.CodeShiftLeft || code == ui.CodeShiftRight
+}
+
+func isKeyCode(ev ui.InputEvent, code ui.KeyCode, key ui.Key) bool {
+	return ev.Code == code || (ev.Code == ui.CodeUnknown && (ev.PhysicalKey == key || ev.Key == key))
+}
+
 func (o *overlay) input(ev ui.InputEvent) bool {
 	if o.done {
 		return true
@@ -418,13 +474,93 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 	}
 	pt := ui.Point{X: ev.X, Y: ev.Y}
 	switch ev.Kind {
+	case ui.InputKeyDown:
+		if o.editing != nil {
+			return false
+		}
+		if isShiftCode(ev.Code) {
+			if ev.Repeat {
+				return true
+			}
+			if ev.Mods&^ui.Shift != 0 || !o.shiftDownAt.IsZero() {
+				o.shiftUsedWithOther = true
+			} else {
+				o.shiftDownAt = evTime(ev)
+				o.shiftUsedWithOther = false
+			}
+			return true
+		}
+		if !o.shiftDownAt.IsZero() {
+			o.shiftUsedWithOther = true
+		}
+		if isKeyCode(ev, ui.CodeSpace, ui.KeySpace) {
+			if o.grab == handleCreate {
+				if !o.spacePanning {
+					o.spacePanning = true
+					o.spaceAnchor = o.ptr
+				}
+				return true
+			}
+			return false
+		}
+		if ev.Mods == 0 && !ev.Repeat {
+			switch {
+			case isKeyCode(ev, ui.CodeKeyG, ui.KeyG):
+				o.toggleSnap()
+				return true
+			case isKeyCode(ev, ui.CodeKeyC, ui.KeyC):
+				if o.magnifying() {
+					o.copyMagnifierColor()
+					return true
+				}
+			case isKeyCode(ev, ui.CodeTab, ui.KeyTab):
+				if o.magnifying() {
+					o.colorFmt = o.colorFmt.next()
+				}
+				return true
+			}
+		}
+		return false
+
+	case ui.InputKeyUp:
+		if o.editing != nil {
+			return false
+		}
+		if isKeyCode(ev, ui.CodeSpace, ui.KeySpace) {
+			if o.spacePanning {
+				o.spacePanning = false
+				return true
+			}
+			return false
+		}
+		if isShiftCode(ev.Code) {
+			if !o.shiftDownAt.IsZero() {
+				elapsed := evTime(ev).Sub(o.shiftDownAt)
+				shouldCycle := !o.shiftUsedWithOther && elapsed >= 0 && elapsed < shiftTapMaxDuration && o.magnifying()
+				o.shiftDownAt = time.Time{}
+				o.shiftUsedWithOther = false
+				if shouldCycle {
+					o.colorFmt = o.colorFmt.next()
+					return true
+				}
+			}
+			return false
+		}
+		return false
+
 	case ui.InputScroll:
+		if !o.shiftDownAt.IsZero() {
+			o.shiftUsedWithOther = true
+		}
 		o.ptr = pt
 		o.aim()
 		o.scroll(ev)
 		return true
 
 	case ui.InputPointerMove:
+		if !o.shiftDownAt.IsZero() && (o.grab != handleNone || o.drawing != nil) {
+			o.shiftUsedWithOther = true
+		}
 		o.ptr = pt
 		o.aim()
 		switch {
@@ -436,6 +572,10 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 		return true
 
 	case ui.InputPointerDown:
+		if !o.shiftDownAt.IsZero() {
+			o.shiftUsedWithOther = true
+		}
+		o.spacePanning = false
 		o.ptr = pt
 		switch ev.Button {
 		case 0:
@@ -481,6 +621,9 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 		return true
 
 	case ui.InputPointerUp:
+		if !o.shiftDownAt.IsZero() {
+			o.shiftUsedWithOther = true
+		}
 		if ev.Button != 0 {
 			return true
 		}
@@ -495,6 +638,7 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 			return true
 		}
 		if o.grab == handleNone {
+			o.spacePanning = false
 			return true
 		}
 		if ev.Canceled {
@@ -505,9 +649,11 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 				o.sel, o.has = o.orig, true
 			}
 			o.grab = handleNone
+			o.spacePanning = false
 			return true
 		}
 		o.dragTo(pt, ev.Mods)
+		o.spacePanning = false
 		if o.grab == handleCreate {
 			if !o.moved {
 				// A click takes the window under it, or the display.
@@ -579,15 +725,29 @@ func (o *overlay) extend(pt ui.Point, square bool) {
 func copySign(v, sign float32) float32 { return float32(math.Copysign(float64(v), float64(sign))) }
 
 // dragTo takes the grab to pt. The edges it moves snap, unless Option
-// is held.
+// is held or session snap is toggled off. While Space is held during
+// handleCreate, moving the pointer pans both o.press and o.sel together.
 func (o *overlay) dragTo(pt ui.Point, mods ui.Modifiers) {
+	if o.grab == handleCreate && o.spacePanning && o.moved {
+		b := o.bounds()
+		stepX, stepY := pt.X-o.spaceAnchor.X, pt.Y-o.spaceAnchor.Y
+		newX := clamp(o.sel.X+stepX, b.X, b.right()-o.sel.W)
+		newY := clamp(o.sel.Y+stepY, b.Y, b.bottom()-o.sel.H)
+		appliedX, appliedY := newX-o.sel.X, newY-o.sel.Y
+		o.sel.X, o.sel.Y = newX, newY
+		o.press.X = clamp(o.press.X+appliedX, b.X, b.right())
+		o.press.Y = clamp(o.press.Y+appliedY, b.Y, b.bottom())
+		o.spaceAnchor = pt
+		return
+	}
 	dx, dy := pt.X-o.press.X, pt.Y-o.press.Y
 	if !o.moved && abs(dx) < 3 && abs(dy) < 3 {
 		return
 	}
 	o.moved = true
+	o.spaceAnchor = pt
 	s := o.snap
-	if mods&ui.Alt != 0 {
+	if o.snapDisabled || mods&ui.Alt != 0 {
 		s = snaps{}
 	}
 	if o.grab == handleCreate {
@@ -599,12 +759,8 @@ func (o *overlay) dragTo(pt ui.Point, mods ui.Modifiers) {
 	o.sel = drag(o.orig, o.grab, dx, dy, o.bounds(), s)
 }
 
-func (o *overlay) nudge(dx, dy float32, grow bool) {
-	h := handleMove
-	if grow {
-		h = handleSE
-	}
-	if r := drag(o.sel, h, dx, dy, o.bounds(), snaps{}); r.W >= 2 && r.H >= 2 {
+func (o *overlay) nudge(dx, dy float32, mode nudgeMode) {
+	if r := nudgeEdge(o.sel, o.bounds(), dx, dy, mode); r.W >= minSelectionSize && r.H >= minSelectionSize {
 		o.sel = r
 	}
 }
@@ -643,6 +799,7 @@ func (o *overlay) paint(p *ui.Painter, r ui.Rect) {
 		}
 		o.paintSize(p, sel)
 	}
+	o.paintHintBar(p, r)
 	if o.magnifying() {
 		o.paintMagnifier(p, r)
 	}
@@ -678,9 +835,12 @@ func (o *overlay) paintSize(p *ui.Painter, s rect) {
 }
 
 // magnifying is whether to show the magnifier: while aiming, making the
-// selection or moving an edge, not while moving the selection or using
-// the toolbar.
+// selection or moving an edge, not while moving or Space-panning the selection
+// or using the toolbar.
 func (o *overlay) magnifying() bool {
+	if o.spacePanning {
+		return false
+	}
 	switch o.grab {
 	case handleMove:
 		return false
@@ -690,28 +850,88 @@ func (o *overlay) magnifying() bool {
 	return true
 }
 
+func (o *overlay) magnifierPixel() (px, py int, c color.RGBA, ok bool) {
+	if o.img == nil {
+		return 0, 0, color.RGBA{}, false
+	}
+	sz := o.img.Bounds().Size()
+	if sz.X <= 0 || sz.Y <= 0 {
+		return 0, 0, color.RGBA{}, false
+	}
+	px = clampInt(int(o.ptr.X*o.scale), 0, sz.X-1)
+	py = clampInt(int(o.ptr.Y*o.scale), 0, sz.Y-1)
+	return px, py, o.img.RGBAAt(px, py), true
+}
+
+func (o *overlay) magnifierInfo() (px, py int, absText, relText, colorText string, c color.RGBA, ok bool) {
+	px, py, c, ok = o.magnifierPixel()
+	if !ok {
+		return 0, 0, "", "", "", color.RGBA{}, false
+	}
+	absText = fmt.Sprintf("(%d, %d)", px, py)
+	if o.has || (o.grab == handleCreate && o.moved) || o.grab > handleMove {
+		selPx := pixels(o.sel, o.scale, o.img.Bounds().Size())
+		relText = fmt.Sprintf("%d×%d  Δ%d,%d", selPx.Dx(), selPx.Dy(), px-selPx.Min.X, py-selPx.Min.Y)
+	}
+	colorText = formatPixelColor(c, o.colorFmt)
+	return px, py, absText, relText, colorText, c, true
+}
+
+func (o *overlay) copyMagnifierColor() {
+	_, _, c, ok := o.magnifierPixel()
+	if !ok {
+		return
+	}
+	val := formatPixelColor(c, o.colorFmt)
+	if o.a != nil {
+		o.a.writeClipboardText(val)
+		swatch := ui.RGB(c.R, c.G, c.B)
+		o.a.toast(toastReq{Text: val, Detail: "已复制颜色", Swatch: &swatch})
+	}
+}
+
 func (o *overlay) paintMagnifier(p *ui.Painter, r ui.Rect) {
 	const (
 		cells = 15 // pixels across, odd so one is in the middle
 		zoom  = 8
 		size  = cells * zoom
-		info  = 40
 		gap   = 20
 	)
+	px, py, absText, relText, colorText, c, ok := o.magnifierInfo()
+	if !ok {
+		return
+	}
 	sz := o.img.Bounds().Size()
-	px := clampInt(int(o.ptr.X*o.scale), 0, sz.X-1)
-	py := clampInt(int(o.ptr.Y*o.scale), 0, sz.Y-1)
+	white, muted := ui.RGB(255, 255, 255), ui.RGB(180, 180, 180)
+	absSpan := ui.Span{Text: absText, Size: 11, Color: muted}
+	colSpan := ui.Span{Text: colorText, Size: 11, Color: white}
+	absW, _ := p.MeasureText(0, absSpan)
+	colW, _ := p.MeasureText(0, colSpan)
+
+	boxW := max(float32(size), absW+8, colW+24)
+	infoH := float32(42)
+	var relSpan ui.Span
+	if relText != "" {
+		relSpan = ui.Span{Text: relText, Size: 11, Color: muted}
+		relW, _ := p.MeasureText(0, relSpan)
+		boxW = max(boxW, relW+8)
+		infoH = 58
+	}
 
 	x, y := o.ptr.X+gap, o.ptr.Y+gap
-	if x+size > r.W {
-		x = o.ptr.X - gap - size
+	if x+boxW+2 > r.W {
+		x = o.ptr.X - gap - boxW
 	}
-	if y+size+info > r.H {
-		y = o.ptr.Y - gap - size - info
+	if y+size+infoH+2 > r.H {
+		y = o.ptr.Y - gap - size - infoH
 	}
-	frame := ui.Rect{X: x - 2, Y: y - 2, W: size + 4, H: size + info + 4}
+	x = clamp(x, 4, max(4, r.W-boxW-4))
+	y = clamp(y, 4, max(4, r.H-size-infoH-4))
+
+	frame := ui.Rect{X: x - 2, Y: y - 2, W: boxW + 4, H: size + infoH + 4}
 	p.Fill(frame, ui.RGBA(20, 20, 20, 0.92), 6)
-	view := ui.Rect{X: x, Y: y, W: size, H: size}
+	vx := x + (boxW-size)/2
+	view := ui.Rect{X: vx, Y: y, W: size, H: size}
 	p.Clip(view, 4, func() {
 		// The pixels around the pointer, cut to the image at its edges,
 		// where the rest of the view stays dark: MyGo's CPU renderer
@@ -722,22 +942,119 @@ func (o *overlay) paintMagnifier(p *ui.Painter, r ui.Rect) {
 		if x1 > x0 && y1 > y0 {
 			src := ui.Rect{X: float32(x0), Y: float32(y0), W: float32(x1 - x0), H: float32(y1 - y0)}
 			dst := ui.Rect{
-				X: x + float32(x0-sx)*zoom, Y: y + float32(y0-sy)*zoom,
+				X: vx + float32(x0-sx)*zoom, Y: y + float32(y0-sy)*zoom,
 				W: src.W * zoom, H: src.H * zoom,
 			}
 			p.ImageRegion(o.bmp, src, dst, ui.ImageOptions{})
 		}
 		mid := float32(cells/2) * zoom
 		guide := ui.RGBA(0x1E, 0x90, 0xFF, 0.35)
-		p.Fill(ui.Rect{X: x, Y: y + mid, W: size, H: zoom}, guide, 0)
-		p.Fill(ui.Rect{X: x + mid, Y: y, W: zoom, H: size}, guide, 0)
-		p.Stroke(ui.Rect{X: x + mid, Y: y + mid, W: zoom, H: zoom}, ui.RGB(255, 255, 255), 0, 1)
+		p.Fill(ui.Rect{X: vx, Y: y + mid, W: size, H: zoom}, guide, 0)
+		p.Fill(ui.Rect{X: vx + mid, Y: y, W: zoom, H: size}, guide, 0)
+		p.Stroke(ui.Rect{X: vx + mid, Y: y + mid, W: zoom, H: zoom}, ui.RGB(255, 255, 255), 0, 1)
 	})
-	c := o.img.RGBAAt(px, py)
-	white, muted := ui.RGB(255, 255, 255), ui.RGB(180, 180, 180)
-	p.Text(x+4, y+size+5, fmt.Sprintf("(%d, %d)", px, py), 11, muted)
-	p.Fill(ui.Rect{X: x + 4, Y: y + size + 23, W: 10, H: 10}, ui.RGB(c.R, c.G, c.B), 2)
-	p.Text(x+20, y+size+21, fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B), 11, white)
+	lineY := y + size + 5
+	p.RichText(x+4, lineY, 0, absSpan)
+	lineY += 16
+	if relText != "" {
+		p.RichText(x+4, lineY, 0, relSpan)
+		lineY += 16
+	}
+	p.Fill(ui.Rect{X: x + 4, Y: lineY + 2, W: 10, H: 10}, ui.RGB(c.R, c.G, c.B), 2)
+	p.RichText(x+20, lineY, 0, colSpan)
+}
+
+func (o *overlay) hintBarText() string {
+	if o.editing != nil {
+		return ""
+	}
+	if o.has || (o.grab == handleCreate && o.moved) {
+		return "Space 平移 · 方向键 微调 · ⌘S 快存 · ↩ 复制"
+	}
+	if o.snapDisabled {
+		return "滚轮 切换元素 · C 取色 · Shift/Tab 切格式 · G 开关吸附(已关) · Esc 取消"
+	}
+	return "滚轮 切换元素 · C 取色 · Shift/Tab 切格式 · G 开关吸附 · Esc 取消"
+}
+
+func (o *overlay) toolbarRect(winW, winH float32) (rect, bool) {
+	if !o.has || o.grab != handleNone || o.drawing != nil || o.ocrOnly {
+		return rect{}, false
+	}
+	mainW := rowWidth(len(toolKeys)+1+3+2, 3, tbButton) + 22 + tbGap
+	mainH := float32(tbButton + 2*tbPad)
+	subW := rowWidth(len(sizes[toolRect])+len(palette), 1, tbSwatch)
+	subH := float32(tbSwatch + 2*tbPad)
+	w, h := mainW, mainH
+	if o.tool != toolNone {
+		w, h = max(mainW, subW), mainH+tbRowGap+subH
+	}
+	x, y := toolbarAt(o.sel, w, h, winW, winH)
+	return rect{X: x, Y: y, W: w, H: h}, true
+}
+
+func (o *overlay) hintBarRect(barW, barH, winW, winH float32) (ui.Rect, bool) {
+	const margin = 20
+	if winW < 120 || winH < 80 {
+		return ui.Rect{}, false
+	}
+	x := clamp((winW-barW)/2, 8, max(8, winW-barW-8))
+	bottom := rect{X: x, Y: max(8, winH-barH-margin), W: barW, H: barH}
+	top := rect{X: x, Y: margin, W: barW, H: barH}
+
+	var avoid []rect
+	var tb rect
+	hasTB := false
+	if r, ok := o.toolbarRect(winW, winH); ok {
+		tb = r.pad(6)
+		hasTB = true
+		avoid = append(avoid, tb)
+	}
+	if o.has || (o.grab == handleCreate && o.moved) {
+		avoid = append(avoid, o.sel.pad(6))
+	}
+	overlapsAny := func(cand rect, rects []rect) bool {
+		for _, a := range rects {
+			if !cand.intersect(a).empty() {
+				return true
+			}
+		}
+		return false
+	}
+	if !overlapsAny(bottom, avoid) {
+		return bottom.ui(), true
+	}
+	if !overlapsAny(top, avoid) {
+		return top.ui(), true
+	}
+	// If the selection covers both edges, still allow placing away from the toolbar.
+	if hasTB {
+		if bottom.intersect(tb).empty() {
+			return bottom.ui(), true
+		}
+		if top.intersect(tb).empty() {
+			return top.ui(), true
+		}
+		return ui.Rect{}, false
+	}
+	return bottom.ui(), true
+}
+
+func (o *overlay) paintHintBar(p *ui.Painter, r ui.Rect) {
+	text := o.hintBarText()
+	if text == "" {
+		return
+	}
+	lbl := ui.Span{Text: text, Size: 12, Weight: 400, Color: ui.RGBA(255, 255, 255, 0.92)}
+	tw, th := p.MeasureText(0, lbl)
+	box, ok := o.hintBarRect(tw+24, th+12, r.W, r.H)
+	if !ok {
+		return
+	}
+	radius := box.H / 2
+	p.Fill(box, ui.RGBA(20, 20, 22, 0.78), radius)
+	p.Stroke(box, ui.RGBA(255, 255, 255, 0.14), radius, 1)
+	p.RichText(box.X+12, box.Y+6, 0, lbl)
 }
 
 // The toolbar's metrics.
@@ -921,6 +1238,9 @@ func (o *overlay) finishWith(act action, invert bool) {
 		return
 	}
 	o.done = true
+	if o.a != nil {
+		o.a.recordLastSelection(o.display.Bounds, sel)
+	}
 	shot := capture.Crop(o.img, pixels(sel, o.scale, o.img.Bounds().Size()))
 	shot = annotated(shot, sel, o.scale, o.shapes, &o.mosaic)
 	b := o.display.Bounds

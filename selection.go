@@ -131,6 +131,67 @@ func drag(orig rect, h handle, dx, dy float32, bounds rect, s snaps) rect {
 	return span(nl, nt, nr, nb)
 }
 
+type nudgeMode int
+
+const (
+	nudgeMove nudgeMode = iota
+	nudgeExpand
+	nudgeShrink
+)
+
+const minSelectionSize float32 = 2
+
+// nudgeEdge adjusts sel by (dx, dy) DIPs within bounds:
+//   - nudgeMove translates sel while keeping its size inside bounds.
+//   - nudgeExpand pushes the edge named by the direction outward (left/top
+//     outward for negative dx/dy, right/bottom outward for positive dx/dy).
+//   - nudgeShrink pulls the edge named by the direction inward while preserving
+//     at least a 2x2 DIP size and staying inside bounds.
+func nudgeEdge(sel, bounds rect, dx, dy float32, mode nudgeMode) rect {
+	if sel.empty() || bounds.empty() {
+		return sel
+	}
+	switch mode {
+	case nudgeMove:
+		w := min(sel.W, bounds.W)
+		h := min(sel.H, bounds.H)
+		x := clamp(sel.X+dx, bounds.X, bounds.right()-w)
+		y := clamp(sel.Y+dy, bounds.Y, bounds.bottom()-h)
+		return rect{X: x, Y: y, W: w, H: h}
+	case nudgeExpand:
+		l, t, r, b := sel.X, sel.Y, sel.right(), sel.bottom()
+		if dx < 0 {
+			l = clamp(l+dx, bounds.X, max(bounds.X, r-minSelectionSize))
+		} else if dx > 0 {
+			r = clamp(r+dx, min(bounds.right(), l+minSelectionSize), bounds.right())
+		}
+		if dy < 0 {
+			t = clamp(t+dy, bounds.Y, max(bounds.Y, b-minSelectionSize))
+		} else if dy > 0 {
+			b = clamp(b+dy, min(bounds.bottom(), t+minSelectionSize), bounds.bottom())
+		}
+		return rect{X: l, Y: t, W: r - l, H: b - t}
+	case nudgeShrink:
+		l, t, r, b := sel.X, sel.Y, sel.right(), sel.bottom()
+		if dx < 0 {
+			maxL := max(l, r-minSelectionSize)
+			l = clamp(l-dx, bounds.X, min(bounds.right(), maxL))
+		} else if dx > 0 {
+			minR := min(r, l+minSelectionSize)
+			r = clamp(r-dx, max(bounds.X, minR), bounds.right())
+		}
+		if dy < 0 {
+			maxT := max(t, b-minSelectionSize)
+			t = clamp(t-dy, bounds.Y, min(bounds.bottom(), maxT))
+		} else if dy > 0 {
+			minB := min(b, t+minSelectionSize)
+			b = clamp(b-dy, max(bounds.Y, minB), bounds.bottom())
+		}
+		return rect{X: l, Y: t, W: r - l, H: b - t}
+	}
+	return sel
+}
+
 func (h handle) cursor() ui.Cursor {
 	switch h {
 	case handleN, handleS:

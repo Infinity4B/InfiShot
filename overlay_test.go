@@ -2,7 +2,10 @@ package main
 
 import (
 	"image"
+	"image/color"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -276,5 +279,248 @@ func TestAnnotatedMosaic(t *testing.T) {
 	// Outside the box, untouched.
 	if out.RGBAAt(150, 150) != shot.RGBAAt(150, 150) {
 		t.Fatal("mosaic spilled out of its box")
+	}
+}
+
+func TestOverlaySpacePanningDuringCreate(t *testing.T) {
+	o, tt := testOverlay()
+	tt.Press(20, 20)
+	tt.Move(100, 80)
+	if o.sel != (rect{20, 20, 80, 60}) {
+		t.Fatalf("initial create sel = %+v", o.sel)
+	}
+	// Hold Space and pan selection by (+40, +30).
+	tt.CodeDown(0, ui.CodeSpace)
+	if !o.spacePanning {
+		t.Fatal("Space did not enter panning mode")
+	}
+	tt.Move(140, 110)
+	if o.sel != (rect{60, 50, 80, 60}) {
+		t.Fatalf("panned sel = %+v, want {60 50 80 60}", o.sel)
+	}
+	if o.press != (ui.Point{X: 60, Y: 50}) {
+		t.Fatalf("panned press = %+v, want {60 50}", o.press)
+	}
+	// Pan past right/bottom screen edge: clamps inside display bounds (400x300).
+	tt.Move(500, 400)
+	if o.sel != (rect{320, 240, 80, 60}) {
+		t.Fatalf("clamped panned sel = %+v, want {320 240 80 60}", o.sel)
+	}
+	// Release Space and drag corner back inward.
+	tt.CodeUp(0, ui.CodeSpace)
+	if o.spacePanning {
+		t.Fatal("Space release left spacePanning active")
+	}
+	tt.Move(360, 280)
+	tt.Release(360, 280)
+	if !o.has || o.sel != (rect{320, 240, 40, 40}) {
+		t.Fatalf("after releasing Space and resizing, sel = %+v (has=%v)", o.sel, o.has)
+	}
+}
+
+func TestOverlayToggleSnapWithG(t *testing.T) {
+	o, tt := testOverlay()
+	o.a.cfg.Snap = true
+	o.setElements([]rect{{70, 50, 80, 40}})
+	tt.Move(100, 60)
+
+	// With snap enabled, hovering highlights the element inside the window.
+	if ch := o.chain(); len(ch) < 3 {
+		t.Fatalf("expected element + window + screen in chain, got %v", ch)
+	}
+	if _, ok := o.current(); !ok {
+		t.Fatal("expected highlight before pressing G")
+	}
+
+	// Press G: disables snap and element highlight for this session without mutating config.
+	tt.CodeDown(0, ui.CodeKeyG)
+	tt.CodeUp(0, ui.CodeKeyG)
+	if !o.snapDisabled {
+		t.Fatal("G did not disable session snap")
+	}
+	if !o.a.cfg.Snap {
+		t.Fatal("G mutated persisted cfg.Snap")
+	}
+	if ch := o.chain(); len(ch) != 1 || ch[0] != o.bounds() {
+		t.Fatalf("chain while snapDisabled = %v, want only screen bounds", ch)
+	}
+	if _, ok := o.current(); ok {
+		t.Fatal("highlight still shown while snapDisabled")
+	}
+	// Dragging near a window edge (X=50) should not snap while snapDisabled.
+	tt.Press(10, 10)
+	tt.Move(48, 80)
+	tt.Release(48, 80)
+	if o.sel.right() != 48 {
+		t.Fatalf("selection snapped to %v while snapDisabled", o.sel.right())
+	}
+
+	// Clear selection and press G again to restore snap & element highlight.
+	tt.RightClickAt(5, 5)
+	tt.Move(100, 60)
+	tt.CodeDown(0, ui.CodeKeyG)
+	tt.CodeUp(0, ui.CodeKeyG)
+	if o.snapDisabled {
+		t.Fatal("second G did not re-enable session snap")
+	}
+	if ch := o.chain(); len(ch) < 3 {
+		t.Fatalf("chain after re-enabling snap = %v", ch)
+	}
+}
+
+func TestOverlayMagnifierCopyAndFormatSwitch(t *testing.T) {
+	o, tt := testOverlay()
+	var copied []string
+	var notices []string
+	o.a.clipboardText = func(s string) { copied = append(copied, s) }
+	o.a.notifyFn = func(title, body string) { notices = append(notices, title+": "+body) }
+
+	// Paint pixel (200, 160) -> pointer (100, 80) at scale 2 with DodgerBlue (#1E90FF).
+	o.img.SetRGBA(200, 160, color.RGBA{0x1E, 0x90, 0xFF, 255})
+	tt.Move(100, 80)
+	if !o.magnifying() {
+		t.Fatal("expected magnifier while aiming")
+	}
+
+	// Copy in default HEX format; overlay remains open and emits Swatch Toast.
+	var toasts []toastReq
+	o.a.toastFn = func(req toastReq) { toasts = append(toasts, req) }
+	tt.CodeDown(0, ui.CodeKeyC)
+	tt.CodeUp(0, ui.CodeKeyC)
+	if o.done {
+		t.Fatal("pressing C closed the capture overlay")
+	}
+	if len(copied) != 1 || copied[0] != "#1E90FF" {
+		t.Fatalf("HEX copy = %v", copied)
+	}
+	wantSwatch := ui.RGB(0x1E, 0x90, 0xFF)
+	if len(toasts) != 1 || toasts[0].Text != "#1E90FF" || toasts[0].Detail != "已复制颜色" || toasts[0].Swatch == nil || *toasts[0].Swatch != wantSwatch {
+		t.Fatalf("HEX swatch toast = %+v", toasts)
+	}
+	// Clear toastFn to also verify backward-compatible notifyFn fallback.
+	o.a.toastFn = nil
+
+	// Tab switches HEX -> RGB.
+	tt.CodeDown(0, ui.CodeTab)
+	tt.CodeUp(0, ui.CodeTab)
+	if o.colorFmt != colorFormatRGB {
+		t.Fatalf("Tab format = %v, want RGB", o.colorFmt)
+	}
+	tt.CodeDown(0, ui.CodeKeyC)
+	tt.CodeUp(0, ui.CodeKeyC)
+	if copied[len(copied)-1] != "rgb(30, 144, 255)" {
+		t.Fatalf("RGB copy = %v", copied)
+	}
+	if len(notices) != 1 || notices[0] != "rgb(30, 144, 255): 已复制颜色" {
+		t.Fatalf("notifyFn fallback = %v", notices)
+	}
+
+	// Short Shift tap (< 350ms) switches RGB -> HSL.
+	tt.CodeDown(ui.Shift, ui.CodeShiftLeft)
+	tt.Advance(120 * time.Millisecond)
+	tt.CodeUp(0, ui.CodeShiftLeft)
+	if o.colorFmt != colorFormatHSL {
+		t.Fatalf("short Shift format = %v, want HSL", o.colorFmt)
+	}
+	tt.CodeDown(0, ui.CodeKeyC)
+	tt.CodeUp(0, ui.CodeKeyC)
+	if copied[len(copied)-1] != "hsl(210, 100%, 56%)" {
+		t.Fatalf("HSL copy = %v", copied)
+	}
+
+	// Right Shift short tap cycles HSL -> HEX.
+	tt.CodeDown(ui.Shift, ui.CodeShiftRight)
+	tt.Advance(80 * time.Millisecond)
+	tt.CodeUp(0, ui.CodeShiftRight)
+	if o.colorFmt != colorFormatHEX {
+		t.Fatalf("short right Shift format = %v, want HEX", o.colorFmt)
+	}
+
+	// Long Shift hold (>= 350ms) must NOT switch format.
+	tt.CodeDown(ui.Shift, ui.CodeShiftLeft)
+	tt.Advance(400 * time.Millisecond)
+	tt.CodeUp(0, ui.CodeShiftLeft)
+	if o.colorFmt != colorFormatHEX {
+		t.Fatalf("long Shift hold switched format to %v", o.colorFmt)
+	}
+
+	// Shift combined with drag selection must NOT switch format on release.
+	tt.CodeDown(ui.Shift, ui.CodeShiftLeft)
+	tt.Advance(50 * time.Millisecond)
+	tt.Press(40, 40)
+	tt.Move(120, 100)
+	tt.Release(120, 100)
+	tt.Advance(50 * time.Millisecond)
+	tt.CodeUp(0, ui.CodeShiftLeft)
+	if o.colorFmt != colorFormatHEX {
+		t.Fatalf("Shift+drag switched format to %v", o.colorFmt)
+	}
+
+	// With a completed selection (magnifier hidden), C must not copy color.
+	prevCopied := len(copied)
+	tt.CodeDown(0, ui.CodeKeyC)
+	tt.CodeUp(0, ui.CodeKeyC)
+	if len(copied) != prevCopied {
+		t.Fatalf("C copied color while magnifier was hidden: %v", copied)
+	}
+
+	// Clear selection and verify Shift + another key does NOT switch format.
+	tt.RightClickAt(5, 5)
+	tt.Move(100, 80)
+	tt.CodeDown(ui.Shift, ui.CodeShiftLeft)
+	tt.Advance(30 * time.Millisecond)
+	tt.CodeDown(ui.Shift, ui.CodeKeyG)
+	tt.CodeUp(ui.Shift, ui.CodeKeyG)
+	tt.Advance(30 * time.Millisecond)
+	tt.CodeUp(0, ui.CodeShiftLeft)
+	if o.colorFmt != colorFormatHEX {
+		t.Fatalf("Shift+G switched format to %v", o.colorFmt)
+	}
+}
+
+func TestOverlayFourEdgeNudgeShortcuts(t *testing.T) {
+	o, tt := selected(t) // {100, 100, 200, 120}
+	tt.Key(ui.Shift, ui.KeyLeft)
+	tt.Key(ui.Shift, ui.KeyUp)
+	if o.sel != (rect{99, 99, 201, 121}) {
+		t.Fatalf("Shift+Left/Up expand = %+v", o.sel)
+	}
+	tt.Key(ui.Alt, ui.KeyLeft)
+	tt.Key(ui.Alt, ui.KeyRight)
+	tt.Key(ui.Alt, ui.KeyUp)
+	tt.Key(ui.Alt, ui.KeyDown)
+	if o.sel != (rect{100, 100, 199, 119}) {
+		t.Fatalf("Alt+Arrows shrink = %+v", o.sel)
+	}
+}
+
+func TestOverlayMagnifierRelativeInfoAndHintBar(t *testing.T) {
+	o, tt := testOverlay()
+	tt.Move(50, 40)
+	_, _, absText, relText, _, _, ok := o.magnifierInfo()
+	if !ok || absText != "(100, 80)" || relText != "" {
+		t.Fatalf("aiming magnifierInfo = (%q, %q, %v)", absText, relText, ok)
+	}
+	if !strings.Contains(o.hintBarText(), "C 取色") {
+		t.Fatalf("aiming hint = %q", o.hintBarText())
+	}
+
+	// While dragging a selection, magnifier also shows relative size/offset and hint switches.
+	tt.Press(20, 20)
+	tt.Move(70, 50)
+	_, _, absText, relText, _, _, ok = o.magnifierInfo()
+	if !ok || absText != "(140, 100)" || relText != "100×60  Δ100,60" {
+		t.Fatalf("dragging magnifierInfo = (%q, %q, %v)", absText, relText, ok)
+	}
+	if !strings.Contains(o.hintBarText(), "Space 平移") {
+		t.Fatalf("selection hint = %q", o.hintBarText())
+	}
+	tt.Release(70, 50)
+
+	// Hint bar moves away when selection covers the bottom of the screen.
+	o.sel = rect{40, 240, 320, 55}
+	box, visible := o.hintBarRect(220, 28, 400, 300)
+	if !visible || box.Y > 40 {
+		t.Fatalf("expected hint bar at top to avoid bottom selection, got %+v (visible=%v)", box, visible)
 	}
 }
