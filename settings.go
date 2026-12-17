@@ -197,14 +197,17 @@ func (w *settingsWindow) record(s shortcutSpec, ev ui.InputEvent) bool {
 		return true
 	}
 	acc := accelerator(ev)
-	switch keyName(ev) {
-	case "Escape":
-		w.cancelRecording()
+	if acc == "" {
 		return true
-	case "Delete", "Backspace":
-		acc = ""
-	case "":
-		return true
+	}
+	if ev.Mods == 0 {
+		switch acc {
+		case "Escape":
+			w.cancelRecording()
+			return true
+		case "Delete", "Backspace":
+			acc = ""
+		}
 	}
 	st := w.a.shortcuts.CheckAccelerator(s.id, acc)
 	if st.detail != "" {
@@ -320,6 +323,11 @@ func (w *settingsWindow) export(c *ui.Context) {
 	hint(c, "多格式导出和样式记忆将在对应功能上线后生效。")
 }
 
+func (w *settingsWindow) saveOCRMode() {
+	w.draft.OCRDisplayMode = modeValues[max(0, slices.Index(modeLabels, w.mode))]
+	w.save()
+}
+
 func (w *settingsWindow) ocr(c *ui.Context) {
 	d := &w.draft
 	settingRow(c, "识别语言", func() {
@@ -338,8 +346,7 @@ func (w *settingsWindow) ocr(c *ui.Context) {
 	w.toggle(c, "识别后自动复制文字", &d.OCRAutoCopy)
 	settingRow(c, "小区域识别结果", func() {
 		if ui.Select(c, &w.mode, modeLabels).Width(160).Changed() {
-			d.OCRDisplayMode = modeValues[slices.Index(modeLabels, w.mode)]
-			w.save()
+			w.saveOCRMode()
 		}
 	})
 	w.toggle(c, "自动识别贴图文字，允许直接选字", &d.PinSelectText)

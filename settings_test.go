@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -91,6 +92,57 @@ func TestSettingsRecording(t *testing.T) {
 	settingsClick(t, v, "常规")
 	if w.a.shortcuts.suspended {
 		t.Fatal("tab change left registration suspended")
+	}
+}
+
+func TestSettingsRecordingModifiers(t *testing.T) {
+	w, v := settingsTester(t)
+	settingsClick(t, v, "快捷键")
+	for _, tc := range []struct {
+		mods ui.Modifiers
+		key  ui.Key
+	}{
+		{0, ui.KeyA}, {0, ui.KeySpace}, {0, ui.KeyEnter}, {ui.Shift, ui.KeyA},
+		{ui.Shift, ui.KeyBackspace}, {ui.Shift, ui.KeyDelete}, {ui.Shift, ui.KeyEscape},
+	} {
+		settingsClick(t, v, "录制截图")
+		v.Key(tc.mods, tc.key)
+		if !v.HasText("请搭配 ⌘、⌃ 或 ⌥") || w.a.cfg.CaptureShortcut != "Cmd+Ctrl+A" || w.a.shortcuts.registered["captureShortcut"] != "Cmd+Ctrl+A" {
+			t.Errorf("%+v: %v", tc, v.Texts())
+		}
+	}
+	if _, err := os.Stat(w.a.cfgPath); !os.IsNotExist(err) {
+		t.Error("rejected shortcuts must not write config")
+	}
+	for _, tc := range []struct {
+		mods ui.Modifiers
+		key  ui.Key
+		want string
+	}{
+		{0, ui.KeyF12, "F12"},
+		{ui.Super, ui.KeyBackspace, "Cmd+Backspace"},
+		{ui.Ctrl, ui.KeyDelete, "Ctrl+Delete"},
+		{ui.Alt, ui.KeyEscape, "Alt+Escape"},
+	} {
+		settingsClick(t, v, "录制截图")
+		v.Key(tc.mods, tc.key)
+		cfg, warnings, err := loadConfig(w.a.cfgPath)
+		if err != nil || len(warnings) != 0 || cfg.CaptureShortcut != tc.want || w.a.shortcuts.registered["captureShortcut"] != tc.want {
+			t.Errorf("%s: saved %q, status %v, %v", tc.want, cfg.CaptureShortcut, warnings, err)
+		}
+	}
+}
+
+func TestSettingsOCRModeFallback(t *testing.T) {
+	w, _ := settingsTester(t)
+	for _, tc := range []struct{ label, want string }{
+		{"始终静默", "always_silent"}, {"始终弹窗", "always_popup"}, {"未知模式", "auto"},
+	} {
+		w.mode = tc.label
+		w.saveOCRMode()
+		if w.draft.OCRDisplayMode != tc.want || w.a.cfg.OCRDisplayMode != tc.want {
+			t.Errorf("%s: draft %q, applied %q", tc.label, w.draft.OCRDisplayMode, w.a.cfg.OCRDisplayMode)
+		}
 	}
 }
 

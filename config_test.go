@@ -57,6 +57,21 @@ func TestConfigRanges(t *testing.T) {
 	}
 }
 
+func TestConfigShortcutModifiers(t *testing.T) {
+	for _, acc := range []string{"A", "Space", "Enter", "Shift+A"} {
+		p := writeFixture(t, `{"captureShortcut":"`+acc+`","ocrShortcut":"F12","pinClipboardShortcut":"Cmd+Backspace","saveDir":"/tmp/shots","snap":false}`)
+		cfg, warnings, err := loadConfig(p)
+		want := defaultConfig()
+		want.OCRShortcut = "F12"
+		want.PinClipboardShortcut = "Cmd+Backspace"
+		want.SaveDir = "/tmp/shots"
+		want.Snap = false
+		if err != nil || !reflect.DeepEqual(cfg, want) || len(warnings) != 1 || !strings.Contains(warnings[0], "captureShortcut") {
+			t.Errorf("%s: %+v, warnings %v, err %v", acc, cfg, warnings, err)
+		}
+	}
+}
+
 func TestConfigCorruptProtected(t *testing.T) {
 	for _, data := range []string{"{", "null", "[]"} {
 		p := writeFixture(t, data)

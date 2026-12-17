@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -42,6 +43,29 @@ func TestAccelerator(t *testing.T) {
 		tc.ev.Kind = ui.InputKeyDown
 		if got := accelerator(tc.ev); got != tc.want {
 			t.Errorf("%+v: %q want %q", tc.ev, got, tc.want)
+		}
+	}
+}
+
+func TestGlobalShortcutModifiers(t *testing.T) {
+	r := &testRegistrar{}
+	m := testShortcuts(r)
+	for _, acc := range []string{"A", "F", "Space", "Enter", "Shift+A", "Shift+Space", "Shift+Up", "F21"} {
+		if st := m.CheckAccelerator("captureShortcut", acc); st.state != registerError {
+			t.Errorf("%s accepted: %+v", acc, st)
+		}
+		m.Reconcile(config{CaptureShortcut: acc})
+	}
+	if len(r.calls) != 0 {
+		t.Errorf("invalid shortcuts reached registrar: %v", r.calls)
+	}
+	valid := []string{"Cmd+Backspace", "Ctrl+Enter", "Alt+Space", "Shift+F12"}
+	for i := 1; i <= 20; i++ {
+		valid = append(valid, fmt.Sprintf("F%d", i))
+	}
+	for _, acc := range valid {
+		if st := m.CheckAccelerator("captureShortcut", acc); st.state != shortcutOK {
+			t.Errorf("%s rejected: %+v", acc, st)
 		}
 	}
 }

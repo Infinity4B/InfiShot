@@ -49,7 +49,10 @@ func symbolicHotKey(get func(string) (int, bool)) (hotKey, bool) {
 	enabled, _ := get("kHISymbolicHotKeyEnabled")
 	code, hasCode := get("kHISymbolicHotKeyCode")
 	mods, hasMods := get("kHISymbolicHotKeyModifiers")
-	return hotKey{uint32(code), uint32(mods)}, enabled == 1 && hasCode && hasMods && code >= 0
+	// Carbon includes the Fn bit on function and arrow keys. Compare only
+	// the modifiers expressible in MyGo accelerators.
+	key := hotKey{uint32(code), uint32(mods) & (cmdMask | shiftMask | altMask | ctrlMask)}
+	return key, enabled == 1 && hasCode && hasMods && code >= 0
 }
 
 func systemHotKeys() map[hotKey]bool {

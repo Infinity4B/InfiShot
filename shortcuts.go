@@ -87,19 +87,19 @@ func (m *shortcutManager) check(id, acc string, cfg config, system func() map[ho
 	if acc == "" {
 		return shortcutStatus{shortcutEmpty, ""}
 	}
-	key, ok := parseHotKey(acc)
-	if !ok {
-		return shortcutStatus{registerError, "不支持这个组合"}
+	key, err := parseHotKey(acc)
+	if err != nil {
+		return shortcutStatus{registerError, err.Error()}
 	}
 	for _, s := range shortcutSpecs {
-		if other, valid := parseHotKey(*s.field(&cfg)); valid && s.id != id && other == key {
+		if other, err := parseHotKey(*s.field(&cfg)); err == nil && s.id != id && other == key {
 			return shortcutStatus{conflictInternal, "与「" + s.label + "」重复"}
 		}
 	}
 	if system()[key] {
 		return shortcutStatus{conflictSystem, "macOS 已占用"}
 	}
-	if own, ok := parseHotKey(m.registered[id]); !ok || own != key {
+	if own, err := parseHotKey(m.registered[id]); err != nil || own != key {
 		if err := m.probe(key); err != nil {
 			if err == errExclusive {
 				return shortcutStatus{conflictExclusive, err.Error()}
@@ -180,7 +180,9 @@ var virtualKeys = map[string]uint32{
 	"num6": 88, "num7": 89, "num8": 91, "num9": 92, "numdec": 65, "nummult": 67, "numadd": 69, "numdiv": 75, "numsub": 78,
 }
 
-func parseHotKey(acc string) (hotKey, bool) {
+var errUnsupportedKey = errors.New("不支持这个组合")
+
+func parseHotKey(acc string) (hotKey, error) {
 	var k hotKey
 	if acc == "+" || strings.HasSuffix(acc, "++") {
 		acc = strings.TrimSuffix(acc, "+") + "plus"
@@ -197,7 +199,7 @@ func parseHotKey(acc string) (hotKey, bool) {
 		case "shift":
 			k.mods |= shiftMask
 		default:
-			return k, false
+			return hotKey{}, errUnsupportedKey
 		}
 	}
 	key := strings.TrimSpace(parts[len(parts)-1])
@@ -215,8 +217,17 @@ func parseHotKey(acc string) (hotKey, bool) {
 		key = "insert"
 	}
 	code, ok := virtualKeys[key]
+	if !ok {
+		return hotKey{}, errUnsupportedKey
+	}
+	// Of the supported names, only F1–F20 (not the letter F) may be
+	// global shortcuts without a primary modifier.
+	functionKey := len(key) > 1 && key[0] == 'f'
+	if !functionKey && k.mods&(cmdMask|ctrlMask|altMask) == 0 {
+		return hotKey{}, errors.New("请搭配 ⌘、⌃ 或 ⌥")
+	}
 	k.code = code
-	return k, ok
+	return k, nil
 }
 
 var namedPositions = []struct {

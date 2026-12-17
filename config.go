@@ -127,7 +127,7 @@ func (c *config) normalize() []string {
 	d := defaultConfig()
 	for _, s := range shortcutSpecs {
 		if acc := *s.field(c); acc != "" {
-			if _, ok := parseHotKey(acc); !ok {
+			if _, err := parseHotKey(acc); err != nil {
 				*s.field(c) = *s.field(&d)
 				warn(s.id)
 			}

@@ -53,3 +53,31 @@ func TestSymbolicHotKey(t *testing.T) {
 		t.Fatal("missing code treated as A")
 	}
 }
+
+func TestSymbolicHotKeyFnMask(t *testing.T) {
+	for _, tc := range []struct {
+		acc        string
+		code, mods int
+	}{
+		{"F11", 103, 131072},
+		{"Ctrl+F2", 120, 135168},
+		{"Ctrl+Shift+Up", 126, 135680},
+	} {
+		t.Run(tc.acc, func(t *testing.T) {
+			entry := map[string]int{
+				"kHISymbolicHotKeyEnabled":   1,
+				"kHISymbolicHotKeyCode":      tc.code,
+				"kHISymbolicHotKeyModifiers": tc.mods,
+			}
+			key, enabled := symbolicHotKey(func(k string) (int, bool) { v, ok := entry[k]; return v, ok })
+			m := testShortcuts(&testRegistrar{})
+			m.system = func() map[hotKey]bool { return map[hotKey]bool{key: enabled} }
+			if st := m.CheckAccelerator("captureShortcut", tc.acc); st.state != conflictSystem {
+				t.Fatalf("key %+v: %+v", key, st)
+			}
+			if st := m.CheckAccelerator("captureShortcut", "Alt+"+tc.acc); st.state != shortcutOK {
+				t.Fatalf("distinct modifiers should not conflict: %+v", st)
+			}
+		})
+	}
+}
