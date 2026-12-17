@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+
+	"github.com/Infinity4B/infishot/internal/ocr"
 )
 
 const usage = `InfiShot — 截图、贴图、文字识别
@@ -29,6 +31,13 @@ InfiShot 已在运行时，命令交给运行中的实例执行，可供 Raycast
 快捷指令等调用。`
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "_ocr-worker" {
+		if err := ocr.RunWorker(os.Stdin, os.Stdout, ocr.DefaultIdleTimeout); err != nil {
+			fmt.Fprintf(os.Stderr, "ocr worker: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	cmd := command(os.Args[1:])
 	if cmd == "help" {
 		fmt.Println(usage)

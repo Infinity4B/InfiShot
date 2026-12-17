@@ -20,7 +20,7 @@ type cgRect struct{ X, Y, W, H float64 }
 
 const visionPath = "/System/Library/Frameworks/Vision.framework/Vision"
 
-func recognize(image []byte, languages []string) (res Result, err error) {
+func recognizeDirect(image []byte, languages []string) (res Result, err error) {
 	if err := macos.Load(visionPath); err != nil {
 		return Result{}, fmt.Errorf("ocr: %w", err)
 	}

@@ -2,4 +2,4 @@
 
 package ocr
 
-func recognize([]byte, []string) (Result, error) { return Result{}, ErrUnsupported }
+func recognizeDirect([]byte, []string) (Result, error) { return Result{}, ErrUnsupported }

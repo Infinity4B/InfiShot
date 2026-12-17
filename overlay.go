@@ -196,14 +196,19 @@ func (o *overlay) view(c *ui.Context) {
 		// Without a selection they take what is highlighted: the window
 		// under the pointer, or the display.
 		for _, s := range []struct {
-			mods ui.Modifiers
-			key  ui.Key
-			act  action
+			mods   ui.Modifiers
+			key    ui.Key
+			act    action
+			invert bool
 		}{
-			{0, ui.KeyEnter, actCopy}, {ui.Cmd, ui.KeyC, actCopy}, {ui.Cmd, ui.KeyS, actSave},
-			{ui.Cmd, ui.KeyT, actPin}, {ui.Cmd, ui.KeyO, actOCR},
+			{0, ui.KeyEnter, actCopy, false},
+			{ui.Cmd, ui.KeyC, actCopy, false},
+			{ui.Cmd, ui.KeyS, actSave, false},
+			{ui.Cmd, ui.KeyT, actPin, false},
+			{ui.Cmd, ui.KeyO, actOCR, false},
+			{ui.Cmd | ui.Alt, ui.KeyO, actOCR, true},
 		} {
-			c.OnShortcut(s.mods, s.key, when(o.idle, func() { o.captureShortcut(s.act) }))
+			c.OnShortcut(s.mods, s.key, when(o.idle, func() { o.captureShortcut(s.act, s.invert) }))
 		}
 		marking := func() bool { return o.has && o.idle() }
 		for _, t := range toolKeys {
@@ -513,7 +518,7 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 				o.session.selectDisplay(o)
 			}
 			if o.ocrOnly {
-				o.finish(actOCR)
+				o.finishWith(actOCR, ev.Mods&ui.Alt != 0)
 			}
 		}
 		return true
@@ -791,7 +796,7 @@ func (o *overlay) toolbar(c *ui.Context, winW, winH float32) {
 		sep()
 		for _, it := range actions {
 			if o.iconButton(c, it.key, it.icon, it.tip, false, false) {
-				o.finish(it.act)
+				o.finishWith(it.act, it.act == actOCR && c.Modifiers()&ui.Alt != 0)
 			}
 		}
 		sep()
@@ -857,7 +862,7 @@ func (o *overlay) iconButton(c *ui.Context, key string, icon *ui.SVG, tip string
 
 // A key arriving just before hover focus changes still targets the screen
 // under the pointer, unless the user already has a selection.
-func (o *overlay) captureShortcut(act action) {
+func (o *overlay) captureShortcut(act action, invert bool) {
 	if o.session != nil && len(o.session.overlays) > 1 {
 		s := o.session
 		if s.active != nil && !s.active.idle() {
@@ -869,19 +874,23 @@ func (o *overlay) captureShortcut(act action) {
 		}
 		o = s.active
 	}
-	o.shortcut(act)
+	o.shortcut(act, invert)
 }
 
 // shortcut finishes with the selection, or without one with the highlight.
-func (o *overlay) shortcut(act action) {
+func (o *overlay) shortcut(act action, invert bool) {
 	if !o.has {
 		o.sel, o.has = o.candidate(), true
 	}
-	o.finish(act)
+	o.finishWith(act, invert)
 }
 
 // finish ends the capture with the selection and the marks on it.
 func (o *overlay) finish(act action) {
+	o.finishWith(act, false)
+}
+
+func (o *overlay) finishWith(act action, invert bool) {
 	o.commitText()
 	// In whole DIPs, so that the image is whole pixels of the screenshot
 	// a DIP and shows in a window of the selection's size unscaled.
@@ -900,7 +909,7 @@ func (o *overlay) finish(act action) {
 		Height: max(1, int(sel.H)),
 	}
 	o.close()
-	o.a.use(act, shot, at)
+	o.a.useWith(act, shot, at, invert)
 }
 
 func (o *overlay) cancel() {
