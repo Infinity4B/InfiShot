@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // ErrUnsupported is returned on systems without a text recognizer.
@@ -16,11 +17,11 @@ var DefaultLanguages = []string{"zh-Hans", "zh-Hant", "en-US"}
 
 // Line is one line of recognized text.
 type Line struct {
-	Text       string
-	Confidence float32
+	Text       string  `json:"text"`
+	Confidence float32 `json:"confidence"`
 	// Box is where the line is in the image, in fractions of its size,
 	// with the origin at the top-left corner.
-	Box Rect
+	Box Rect `json:"box"`
 }
 
 // CharBoxes estimates where each rune of the line is: its box divided
@@ -55,11 +56,16 @@ func width(r rune) float64 {
 func Separator(prev, next string) string { return joiner(prev, next) }
 
 // Rect is a rectangle in fractions of the image's size.
-type Rect struct{ X, Y, W, H float64 }
+type Rect struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+}
 
 // Result is the text of one image.
 type Result struct {
-	Lines []Line
+	Lines []Line `json:"lines"`
 }
 
 // Text joins the lines in reading order: rows from top to bottom, and the
@@ -81,7 +87,16 @@ func (r Result) Text() string {
 	return b.String()
 }
 
+var inProcessForTest atomic.Bool
+
+// SetInProcessForTest toggles running Recognize directly in the current
+// process instead of spawning a worker subprocess. Intended for tests where
+// os.Executable() is a go test binary that does not handle "_ocr-worker".
+func SetInProcessForTest(v bool) { inProcessForTest.Store(v) }
+
 // Recognize finds the text in an encoded image (PNG, JPEG, ...).
+// By default it delegates to the package-level short-lived worker subprocess
+// so Vision's ~100 MB model memory is reclaimed after idle exit.
 func Recognize(image []byte, languages ...string) (Result, error) {
 	if len(image) == 0 {
 		return Result{}, errors.New("ocr: 图片为空")
@@ -89,7 +104,10 @@ func Recognize(image []byte, languages ...string) (Result, error) {
 	if len(languages) == 0 {
 		languages = DefaultLanguages
 	}
-	return recognize(image, languages)
+	if inProcessForTest.Load() {
+		return recognizeDirect(image, languages)
+	}
+	return defaultClient.Recognize(image, languages...)
 }
 
 // Rows groups lines that share a baseline into rows, sorted top to bottom,

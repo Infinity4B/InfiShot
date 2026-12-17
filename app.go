@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 
 	"github.com/Infinity4B/infishot/internal/capture"
+	"github.com/Infinity4B/infishot/internal/ocr"
 )
 
 // Native callbacks and views run on the main thread. Only annotation
@@ -42,6 +43,12 @@ type app struct {
 	// Open pins stay lowered whenever len(saves) > 0.
 	saves     map[*image.RGBA]saveHandle
 	savePanel savePanel // nil uses platformSavePanel
+	notice    *noticeHUD
+	// Optional hooks for deterministic unit tests; nil uses production behavior.
+	notifyFn      func(title, body string)
+	ocrRecognize  func(img []byte, langs ...string) (ocr.Result, error)
+	clipboardText func(text string)
+	openOCR       func(img *image.RGBA, near mygo.Rectangle, prefilled *ocrOutcome)
 	// grantedAtStart is whether the app had the Screen Recording
 	// permission when it started: macOS lets it capture only then.
 	grantedAtStart bool
@@ -91,7 +98,14 @@ func (a *app) ready() {
 			a.tray.SetMenu(a.trayMenu())
 		}
 	})
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { a.flushAnnotationStyle(); a.tray.Destroy() })
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		a.flushAnnotationStyle()
+		ocr.CloseWorker()
+		if a.notice != nil {
+			a.notice.close()
+		}
+		a.tray.Destroy()
+	})
 
 	// Set up before the first capture: the permission, then the shortcuts.
 	if !a.grantedAtStart || !a.welcomed() {
@@ -275,6 +289,10 @@ func (a *app) mayCapture() bool {
 // image is on screen, in desktop points, for those that place a window
 // by it.
 func (a *app) use(act action, img *image.RGBA, at mygo.Rectangle) {
+	a.useWith(act, img, at, false)
+}
+
+func (a *app) useWith(act action, img *image.RGBA, at mygo.Rectangle, invertOCR bool) {
 	switch act {
 	case actCopy:
 		go func() {
@@ -291,7 +309,7 @@ func (a *app) use(act action, img *image.RGBA, at mygo.Rectangle) {
 	case actPin:
 		a.pins = append(a.pins, newPin(a, img, at))
 	case actOCR:
-		a.ocrs = append(a.ocrs, newOCRWindow(a, img, at))
+		a.startOCR(img, at, invertOCR)
 	}
 }
 
@@ -458,6 +476,29 @@ func (a *app) removePin(p *pin) {
 
 func (a *app) removeOCR(o *ocrWindow) {
 	a.ocrs = slices.DeleteFunc(a.ocrs, func(q *ocrWindow) bool { return q == o })
+}
+
+// notify presents lightweight, non-focus-stealing feedback (hooked by Toast
+// HUD in later work, and injectable in tests).
+func (a *app) notify(title, body string) {
+	if a.notifyFn != nil {
+		a.notifyFn(title, body)
+		return
+	}
+	if body != "" {
+		log.Printf("%s: %s", title, body)
+	} else {
+		log.Printf("%s", title)
+	}
+	mygo.RunOnMain(func() { a.showNotice(title, body) })
+}
+
+func (a *app) writeClipboardText(text string) {
+	if a.clipboardText != nil {
+		a.clipboardText(text)
+		return
+	}
+	mygo.Clipboard.WriteText(text)
 }
 
 // fail reports an error in a dialog, without blocking the caller.

@@ -42,6 +42,9 @@ func TestRecognizeEmpty(t *testing.T) {
 // TestRecognize renders text and reads it back with the system's
 // recognizer. Set INFISHOT_OCR_IMAGE to a PNG to print what it reads.
 func TestRecognize(t *testing.T) {
+	SetInProcessForTest(true)
+	t.Cleanup(func() { SetInProcessForTest(false) })
+
 	img := renderText(t, "InfiShot OCR 2026")
 	res, err := Recognize(img)
 	if errors.Is(err, ErrUnsupported) {
