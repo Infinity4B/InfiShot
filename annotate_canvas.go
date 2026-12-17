@@ -254,7 +254,35 @@ func (c *annotationCanvas) busy() bool {
 	return c.drawing != nil || c.gesture != handleNone || c.erasing
 }
 
+func (c *annotationCanvas) HandleCommand(ev ui.InputEvent) bool {
+	if ev.Kind != ui.InputCommand || c.editing != nil || c.busy() {
+		return false
+	}
+	switch ev.Text {
+	case "undo":
+		c.undo()
+		return true
+	case "redo":
+		c.redo()
+		return true
+	case "copy":
+		if s := c.selected(); s != nil {
+			c.clipboard = s.clone()
+			return true
+		}
+	case "paste", "pasteAndMatchStyle":
+		if c.clipboard != nil {
+			c.duplicate(c.clipboard)
+			return true
+		}
+	}
+	return false
+}
+
 func (c *annotationCanvas) HandleKey(ev ui.InputEvent) bool {
+	if ev.Kind == ui.InputCommand {
+		return c.HandleCommand(ev)
+	}
 	if ev.Kind != ui.InputKeyDown || c.editing != nil || c.busy() {
 		return false
 	}

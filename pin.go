@@ -53,6 +53,7 @@ type pin struct {
 	selecting     bool  // whether a drag is selecting text
 	ptr           ui.Point
 	size          ui.Point // the window's, in DIPs
+	focusFn       func()   // optional hook for deterministic unit tests
 }
 
 func newPin(a *app, img *image.RGBA, at mygo.Rectangle) *pin {
@@ -322,18 +323,20 @@ func (p *pin) setZoom(zoom, x, y float64) {
 	if math.Abs(zoom-1) < 0.02 {
 		zoom = 1 // snap to the original size
 	}
-	b := p.win.Bounds()
-	w, h := math.Max(8, p.w*zoom), math.Max(8, p.h*zoom)
-	if x < 0 {
-		x, y = float64(b.Width)/2, float64(b.Height)/2
+	if p.win != nil && mygo.App.IsReady() {
+		b := p.win.Bounds()
+		w, h := math.Max(8, p.w*zoom), math.Max(8, p.h*zoom)
+		if x < 0 {
+			x, y = float64(b.Width)/2, float64(b.Height)/2
+		}
+		kx, ky := w/float64(b.Width), h/float64(b.Height)
+		p.win.SetBounds(mygo.Rectangle{
+			X:      b.X + int(math.Round(x-x*kx)),
+			Y:      b.Y + int(math.Round(y-y*ky)),
+			Width:  int(math.Round(w)),
+			Height: int(math.Round(h)),
+		})
 	}
-	kx, ky := w/float64(b.Width), h/float64(b.Height)
-	p.win.SetBounds(mygo.Rectangle{
-		X:      b.X + int(math.Round(x-x*kx)),
-		Y:      b.Y + int(math.Round(y-y*ky)),
-		Width:  int(math.Round(w)),
-		Height: int(math.Round(h)),
-	})
 	p.zoom = zoom
 	p.syncToolbar()
 	p.flash(fmt.Sprintf("%.0f%%", zoom*100))
@@ -446,7 +449,11 @@ func (p *pin) quickSave() { p.a.useWith(actQuickSave, p.img, mygo.Rectangle{}, f
 
 func (p *pin) recognize() { p.a.use(actOCR, p.img, p.win.Bounds()) }
 
-func (p *pin) close() { p.win.Close() }
+func (p *pin) close() {
+	if p.win != nil && mygo.App.IsReady() {
+		p.win.Close()
+	}
+}
 
 func (p *pin) clearSelection() {
 	if p.hasSelection() {
@@ -493,15 +500,21 @@ func (p *pin) setGhost(on bool) {
 	p.ghost = on
 	p.stopGestures()
 	p.hideToolbar()
-	p.win.SetIgnoreMouseEvents(on)
-	// Keep the user's opacity unchanged while applying a temporary override.
-	if on {
-		p.win.SetOpacity(.65)
-	} else {
-		p.win.SetOpacity(p.opacity)
+	if p.win != nil && mygo.App.IsReady() {
+		p.win.SetIgnoreMouseEvents(on)
+		// Keep the user's opacity unchanged while applying a temporary override.
+		if on {
+			p.win.SetOpacity(.65)
+		} else {
+			p.win.SetOpacity(p.opacity)
+		}
 	}
-	p.win.Invalidate()
-	p.a.rebuildTray()
+	if p.win != nil {
+		p.win.Invalidate()
+	}
+	if p.a != nil {
+		p.a.rebuildTray()
+	}
 }
 
 func (p *pin) dragPNG() error {

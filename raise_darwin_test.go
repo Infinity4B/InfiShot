@@ -2,7 +2,11 @@
 
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/egoist/mygo"
+)
 
 func TestPinWindowLevel(t *testing.T) {
 	if pinWindowLevel <= nsStatusWindowLevel {
@@ -17,4 +21,9 @@ func TestPinWindowLevel(t *testing.T) {
 	if nsFloatingWindowLevel >= nsModalPanelWindowLevel {
 		t.Errorf("nsFloatingWindowLevel = %d, want < %d (modal save panel)", nsFloatingWindowLevel, nsModalPanelWindowLevel)
 	}
+}
+
+func TestNonActivatingToolbarSafeWhenUnready(t *testing.T) {
+	nonActivatingToolbar(nil)
+	nonActivatingToolbar(&mygo.Window{})
 }

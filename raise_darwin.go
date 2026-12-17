@@ -50,6 +50,21 @@ func placeFreely(w *mygo.Window) {
 	}
 }
 
+// nonActivatingToolbar marks an external toolbar NSPanel instance so clicking
+// its buttons or blank space does not steal key-window focus from its owner
+// pin window. Applied per instance only: overlay and pin windows share
+// MyGoPanel and must remain able to become key windows.
+func nonActivatingToolbar(w *mygo.Window) {
+	if w == nil || !mygo.App.IsReady() {
+		return
+	}
+	if h := objc.ID(w.NativeHandle()); h != 0 {
+		if h.Send(objc.RegisterName("respondsToSelector:"), objc.RegisterName("setBecomesKeyOnlyIfNeeded:")) != 0 {
+			h.Send(objc.RegisterName("setBecomesKeyOnlyIfNeeded:"), true)
+		}
+	}
+}
+
 // raisePin lifts a pin window to pinWindowLevel (101), above the Dock,
 // Notification Center, Siri, and menu bar, while sharing the pop-up menu
 // level so context menus still open above it and staying below the capture

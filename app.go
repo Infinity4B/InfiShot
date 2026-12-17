@@ -779,17 +779,22 @@ func (a *app) toggleAllPinsVisible() {
 				continue
 			}
 			p.hidden = false
-			p.restoreLevel()
-			p.win.ShowInactive()
+			if mygo.App.IsReady() {
+				p.restoreLevel()
+				p.win.ShowInactive()
+			}
 			p.win.Invalidate()
 			if p.mode != pinView {
 				p.showToolbar()
+				p.focusWindow()
 			}
-		} else if p.win.IsVisible() {
+		} else if !mygo.App.IsReady() || p.win.IsVisible() {
 			p.hidden = true
 			p.stopGestures()
 			p.hideToolbar()
-			p.win.Hide()
+			if mygo.App.IsReady() {
+				p.win.Hide()
+			}
 		}
 	}
 	a.rebuildTray()
