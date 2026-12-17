@@ -19,9 +19,11 @@ type action int
 
 const (
 	actCopy action = iota
-	actSave
+	actQuickSave
+	actSaveAs
 	actPin
 	actOCR
+	actSave = actSaveAs // pin.go keeps its existing Save As command
 )
 
 var (
@@ -203,7 +205,8 @@ func (o *overlay) view(c *ui.Context) {
 		}{
 			{0, ui.KeyEnter, actCopy, false},
 			{ui.Cmd, ui.KeyC, actCopy, false},
-			{ui.Cmd, ui.KeyS, actSave, false},
+			{ui.Cmd, ui.KeyS, actQuickSave, false},
+			{ui.Cmd | ui.Shift, ui.KeyS, actSaveAs, false},
 			{ui.Cmd, ui.KeyT, actPin, false},
 			{ui.Cmd, ui.KeyO, actOCR, false},
 			{ui.Cmd | ui.Alt, ui.KeyO, actOCR, true},
@@ -762,9 +765,9 @@ func (o *overlay) toolbar(c *ui.Context, winW, winH float32) {
 	}{
 		{"ocr", iconOCR, "识别文字 (⌘O)", actOCR},
 		{"pin", iconPin, "贴到屏幕上 (⌘T)", actPin},
-		{"save", iconSave, "保存 (⌘S)", actSave},
+		{"save", iconSave, "快存 (⌘S)", actQuickSave},
 	}
-	mainW := rowWidth(len(toolKeys)+1+len(actions)+2, 3, tbButton)
+	mainW := rowWidth(len(toolKeys)+1+len(actions)+2, 3, tbButton) + 22 + tbGap
 	mainH := float32(tbButton + 2*tbPad)
 	subW := rowWidth(len(sizes[toolRect])+len(palette), 1, tbSwatch)
 	subH := float32(tbSwatch + 2*tbPad)
@@ -798,6 +801,25 @@ func (o *overlay) toolbar(c *ui.Context, winW, winH float32) {
 			if o.iconButton(c, it.key, it.icon, it.tip, false, false) {
 				o.finishWith(it.act, it.act == actOCR && c.Modifiers()&ui.Alt != 0)
 			}
+		}
+		more := ui.ButtonBase(c.Key("saveMenu")).Size(22, tbButton).Radius(6).Label("保存选项").Tooltip("另存为、格式与最近目录")
+		if more.Hovered() {
+			more.Background(t.SurfaceHover)
+		}
+		more.Children(func() { ui.Text(c, "▾").FontSize(14) })
+		if more.Clicked() && o.win != nil {
+			// Let the current frame finish before entering AppKit's menu loop.
+			go mygo.RunOnMain(func() {
+				if o.done {
+					return
+				}
+				// Temporarily share the menu level so the overlay cannot obscure it.
+				raisePin(o.win)
+				o.saveMenu().PopupAt(o.win, int(x+mainW-2*tbButton-3*tbGap-tbPad-22), int(y+mainH))
+				if !o.done {
+					coverScreen(o.win, o.display.Bounds)
+				}
+			})
 		}
 		sep()
 		if o.iconButton(c, "cancel", iconClose, "取消 (Esc)", false, false) {
@@ -909,7 +931,7 @@ func (o *overlay) finishWith(act action, invert bool) {
 		Height: max(1, int(sel.H)),
 	}
 	o.close()
-	o.a.useWith(act, shot, at, invert)
+	o.a.useWith(act, shot, at, invert, float64(o.scale))
 }
 
 func (o *overlay) cancel() {
@@ -936,3 +958,37 @@ func (o *overlay) closeWindow() {
 }
 
 func clampInt(v, lo, hi int) int { return max(lo, min(v, hi)) }
+
+func (o *overlay) saveMenu() *mygo.Menu {
+	a := o.a
+	cfg := a.configSnapshot()
+	items := []*mygo.MenuItem{{Label: "另存为…", Accelerator: "Cmd+Shift+S", Click: func(*mygo.MenuItem, *mygo.Window) { o.finish(actSaveAs) }}, mygo.Separator()}
+	for _, label := range []string{"PNG", "JPG", "WebP"} {
+		format := strings.ToLower(label)
+		items = append(items, &mygo.MenuItem{Label: label, Type: mygo.MenuItemRadio, Checked: cfg.ExportFormat == format, Click: func(*mygo.MenuItem, *mygo.Window) {
+			if err := a.updateConfig(func(c *config) { c.ExportFormat = format }); err != nil {
+				a.fail("无法保存导出格式", err)
+			}
+			if w := a.settings; w != nil {
+				w.draft.ExportFormat, w.format = format, label
+				w.win.Invalidate()
+			}
+		}})
+	}
+	if len(a.recentDirs) > 0 {
+		items = append(items, mygo.Separator(), &mygo.MenuItem{Label: "快存到最近目录", Disabled: true})
+		for _, dir := range a.recentDirs {
+			items = append(items, &mygo.MenuItem{Label: dir, Click: func(*mygo.MenuItem, *mygo.Window) {
+				if err := a.updateConfig(func(c *config) { c.SaveDir = dir }); err != nil {
+					a.fail("无法保存默认目录", err)
+				}
+				if w := a.settings; w != nil {
+					w.draft.SaveDir = dir
+					w.win.Invalidate()
+				}
+				o.finish(actQuickSave)
+			}})
+		}
+	}
+	return mygo.NewMenu(items)
+}
