@@ -54,7 +54,7 @@ func defaultConfig() config {
 		ExportFormat:          "png",
 		ExportQuality:         90,
 		FilenameTemplate:      defaultTemplate,
-		HistoryLimit:          20,
+		HistoryLimit:          10,
 		RememberAnnotateStyle: true,
 		LastAnnotateSize:      1,
 		OCRLanguages:          []string{"zh-Hans", "zh-Hant", "en-US"},
@@ -178,12 +178,7 @@ func (c config) filenamePreview(t time.Time) string {
 	if !validTemplate(tmpl) {
 		tmpl = defaultTemplate
 	}
-	return strings.NewReplacer(
-		"{date}", t.Format("20060102"),
-		"{time}", t.Format("150405"),
-		"{datetime}", t.Format("20060102_150405"),
-		"{w}", "1920", "{h}", "1080", "{seq}", "1", "{format}", c.ExportFormat,
-	).Replace(tmpl) + "." + c.ExportFormat
+	return renderFilename(tmpl, exportMeta{Time: t, Width: 1920, Height: 1080, Seq: 1, Format: c.ExportFormat}) + "." + c.ExportFormat
 }
 
 func saveConfig(path string, cfg config) error {

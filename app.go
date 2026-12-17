@@ -23,8 +23,8 @@ import (
 	"github.com/Infinity4B/infishot/internal/ocr"
 )
 
-// Native callbacks and views run on the main thread. Only annotation
-// preferences and their deferred writes may run off that thread.
+// Native callbacks and views run on the main thread. Background encoders
+// use snapshots of export settings and synchronize history separately.
 type app struct {
 	cfg        config
 	cfgPath    string
@@ -38,12 +38,16 @@ type app struct {
 	configErr  error
 	styleTimer *time.Timer
 	welcome    *welcome
-	// saves tracks open save panels keyed by image, so repeated ⌘S on the same
+	// saves tracks open save panels keyed by image, so repeated ⇧⌘S on the same
 	// image focuses its panel while a different image opens its own panel.
 	// Open pins stay lowered whenever len(saves) > 0.
-	saves     map[*image.RGBA]saveHandle
-	savePanel savePanel // nil uses platformSavePanel
-	notice    *noticeHUD
+	saves      map[*image.RGBA]saveHandle
+	savePanel  savePanel // nil uses platformSavePanel
+	hud        toastHUD
+	history    screenshotHistory
+	recentDirs []string
+	exportSeq  int
+	dispatch   func(func()) // main-thread dispatcher in headless tests
 	// Optional hooks for deterministic unit tests; nil uses production behavior.
 	notifyFn      func(title, body string)
 	ocrRecognize  func(img []byte, langs ...string) (ocr.Result, error)
@@ -68,6 +72,7 @@ func (a *app) ready() {
 	if err != nil {
 		log.Printf("暂停写入配置 %s: %v", path, err)
 	}
+	a.history.setLimit(a.cfg.HistoryLimit)
 	a.grantedAtStart = screenGranted()
 	a.shortcuts = newShortcutManager(mygo.GlobalShortcut, map[string]func(){
 		"captureShortcut":      func() { a.capture(false) },
@@ -101,10 +106,11 @@ func (a *app) ready() {
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		a.flushAnnotationStyle()
 		ocr.CloseWorker()
-		if a.notice != nil {
-			a.notice.close()
-		}
+		a.hud.close()
+		a.history.setLimit(0)
+		dragFiles.close()
 		a.tray.Destroy()
+		a.tray = nil
 	})
 
 	// Set up before the first capture: the permission, then the shortcuts.
@@ -119,7 +125,7 @@ func (a *app) ready() {
 		}
 	}
 	if len(failed) > 0 {
-		a.alert("部分快捷键不可用", strings.Join(failed, "\n")+"\n请在「设置 → 快捷键」中修改。")
+		a.notify("部分快捷键不可用", strings.Join(failed, "\n")+"\n请在「设置 → 快捷键」中修改。")
 	}
 }
 
@@ -142,12 +148,11 @@ func (a *app) configSnapshot() config {
 func (a *app) applyConfig(next config) {
 	next.normalize()
 	a.cfg = next
+	a.history.setLimit(next.HistoryLimit)
 	if a.shortcuts != nil {
 		a.shortcuts.Reconcile(next)
 	}
-	if a.tray != nil {
-		a.tray.SetMenu(a.trayMenu())
-	}
+	a.rebuildTray()
 }
 
 func (a *app) updateConfig(edit func(*config)) error {
@@ -224,6 +229,7 @@ func (a *app) menu() *mygo.Menu {
 		{Label: "截图", Accelerator: a.cfg.CaptureShortcut, Click: later(func() { a.capture(false) })},
 		{Label: "截图并识别文字", Accelerator: a.cfg.OCRShortcut, Click: later(func() { a.capture(true) })},
 		{Label: "从剪贴板贴图", Accelerator: a.cfg.PinClipboardShortcut, Click: func(*mygo.MenuItem, *mygo.Window) { a.pinClipboard() }},
+		a.historyMenu(),
 		{Label: "关闭所有贴图", Click: func(*mygo.MenuItem, *mygo.Window) { a.closePins() }},
 		mygo.Separator(),
 		{Label: "设置…", Accelerator: "Cmd+,", Click: func(*mygo.MenuItem, *mygo.Window) { a.openSettings() }},
@@ -249,6 +255,7 @@ func (a *app) capture(ocrOnly bool) {
 	if !a.mayCapture() {
 		return
 	}
+	a.hud.hide()
 	// Get the windows and take all snapshots before any overlay is shown.
 	wins, err := capture.Windows()
 	if err != nil {
@@ -289,34 +296,49 @@ func (a *app) mayCapture() bool {
 // image is on screen, in desktop points, for those that place a window
 // by it.
 func (a *app) use(act action, img *image.RGBA, at mygo.Rectangle) {
-	a.useWith(act, img, at, false)
+	a.useWith(act, img, at, false, 1)
 }
 
-func (a *app) useWith(act action, img *image.RGBA, at mygo.Rectangle, invertOCR bool) {
+func (a *app) useWith(act action, img *image.RGBA, at mygo.Rectangle, invertOCR bool, scale float64) {
 	switch act {
 	case actCopy:
+		e := a.history.reserve(img, scale)
 		go func() {
 			data, err := encodePNG(img, png.BestSpeed)
-			if err == nil {
-				err = mygo.Clipboard.Write(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data))))
-			}
 			if err != nil {
 				a.fail("复制失败", err)
+				return
+			}
+			if a.copyPNG(data) {
+				a.record(e, img, data)
 			}
 		}()
-	case actSave:
-		a.save(img)
+	case actQuickSave:
+		a.export(img, scale, false)
+	case actSaveAs:
+		a.export(img, scale, true)
 	case actPin:
 		a.pins = append(a.pins, newPin(a, img, at))
+		go a.record(a.history.reserve(img, scale), img, nil)
 	case actOCR:
 		a.startOCR(img, at, invertOCR)
 	}
 }
 
+func (a *app) copyPNG(data []byte) bool {
+	if err := mygo.Clipboard.Write(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data)))); err != nil {
+		a.fail("复制失败", err)
+		return false
+	}
+	a.notify("已复制到剪贴板", "")
+	return true
+}
+
 type saveOptions struct {
-	title string
-	dir   string
-	name  string
+	ext, format string
+	title       string
+	dir         string
+	name        string
 }
 
 // savePanel presents the native save dialog without blocking the main thread.
@@ -337,19 +359,31 @@ type saveHandle interface {
 // saveOpen reports whether any save panel is currently open.
 func (a *app) saveOpen() bool { return len(a.saves) > 0 }
 
-// save opens a save panel for img on the main thread, lowering open pins while
-// any save panel is visible so they cannot cover it. A repeated request for an
-// image that already has an open panel brings that panel forward; a request for
-// a different image opens its own modeless panel.
-func (a *app) save(img *image.RGBA) {
-	mygo.RunOnMain(func() { a.saveOnMain(img) })
-}
+func (a *app) saveOnMain(img *image.RGBA) { a.export(img, 1, true) }
 
-func (a *app) saveOnMain(img *image.RGBA) {
-	if h, ok := a.saves[img]; ok {
+// Snapshot format, scale and template before showing a modeless panel.
+func (a *app) export(img *image.RGBA, scale float64, ask bool) {
+	if h, ok := a.saves[img]; ask && ok {
 		if h != nil {
 			h.focus()
 		}
+		return
+	}
+	cfg := a.configSnapshot()
+	if cfg.ExportFormat == "" {
+		cfg.ExportFormat = "png"
+	}
+	opt := exportOptions{Format: cfg.ExportFormat, Quality: cfg.ExportQuality, Downsample1x: cfg.Downsample1x, DisplayScale: scale}
+	size := opt.size(img.Rect.Size())
+	a.exportSeq++
+	name := renderFilename(cfg.FilenameTemplate, exportMeta{Time: time.Now(), Width: size.X, Height: size.Y, Seq: a.exportSeq, Format: opt.Format})
+	dir := cfg.saveDir()
+	save := func(chosen string) {
+		e := a.history.reserve(img, scale)
+		go a.writeScreenshot(img, e, opt, dir, name, chosen)
+	}
+	if !ask {
+		save("")
 		return
 	}
 	panel := a.savePanel
@@ -368,12 +402,13 @@ func (a *app) saveOnMain(img *image.RGBA) {
 		a.lowerPins()
 	}
 
-	dir := a.configSnapshot().saveDir()
 	_ = os.MkdirAll(dir, 0o755)
 	opts := saveOptions{
-		title: "保存截图",
-		dir:   dir,
-		name:  "InfiShot_" + time.Now().Format("20060102_150405") + ".png",
+		title:  "保存截图",
+		dir:    dir,
+		name:   name + "." + opt.Format,
+		ext:    opt.Format,
+		format: opt.Format,
 	}
 	h := panel.show(opts, func(path string, err error) {
 		closed = true
@@ -382,22 +417,57 @@ func (a *app) saveOnMain(img *image.RGBA) {
 			a.raisePins()
 		}
 		if err != nil {
-			log.Printf("保存截图: %v", err)
+			a.fail("保存截图", err)
 			return
 		}
 		if path == "" {
 			return
 		}
-		path = ensurePNGExt(path)
-		go func() {
-			if err := writeSavedPNG(path, img); err != nil {
-				a.fail("保存失败", err)
-			}
-		}()
+		save(ensureExt(path, opts.ext))
 	})
 	if !closed {
 		a.saves[img] = h
 	}
+}
+
+func (a *app) onMain(fn func()) {
+	if a.dispatch != nil {
+		a.dispatch(fn)
+		return
+	}
+	mygo.RunOnMain(fn)
+}
+
+func (a *app) writeScreenshot(img *image.RGBA, e historyEntry, opt exportOptions, dir, name, chosen string) {
+	data, ext, err := encodeImage(img, opt)
+	if err != nil {
+		a.fail("保存失败", err)
+		return
+	}
+	path, err := writeExport(dir, name, ext, chosen, data)
+	if err != nil {
+		a.fail("保存失败", err)
+		return
+	}
+	a.onMain(func() { a.saved(path) })
+	if ext != "png" || opt.size(img.Rect.Size()) != img.Rect.Size() {
+		data = nil
+	}
+	a.record(e, img, data)
+}
+
+func (a *app) saved(path string) {
+	if a.hud.closed {
+		return
+	}
+	dir := filepath.Dir(path)
+	a.recentDirs = slices.DeleteFunc(a.recentDirs, func(d string) bool { return d == dir })
+	a.recentDirs = append([]string{dir}, a.recentDirs...)
+	a.recentDirs = a.recentDirs[:min(5, len(a.recentDirs))]
+	a.toast(toastReq{
+		Text: "已保存截图", Detail: filepath.Base(path),
+		ActionLabel: "在访达中显示", OnAction: func() { mygo.Shell.ShowItemInFolder(path) },
+	})
 }
 
 func (a *app) lowerPins() {
@@ -418,10 +488,7 @@ func (a *app) raisePins() {
 
 // ensurePNGExt appends ".png" when path does not already end in it.
 func ensurePNGExt(path string) string {
-	if path == "" || strings.EqualFold(filepath.Ext(path), ".png") {
-		return path
-	}
-	return path + ".png"
+	return ensureExt(path, "png")
 }
 
 func writeSavedPNG(path string, img image.Image) error {
@@ -436,7 +503,7 @@ func writeSavedPNG(path string, img image.Image) error {
 func (a *app) pinClipboard() {
 	data := mygo.Clipboard.ReadImage()
 	if len(data) == 0 {
-		a.alert("剪贴板中没有图片", "先复制一张图片，再使用「从剪贴板贴图」。")
+		a.notify("剪贴板中没有图片", "先复制一张图片，再使用「从剪贴板贴图」。")
 		return
 	}
 	// In sRGB, whatever profile the image carries.
@@ -445,9 +512,15 @@ func (a *app) pinClipboard() {
 		a.fail("无法读取剪贴板中的图片", err)
 		return
 	}
+	a.pins = append(a.pins, newPin(a, img, imagePlacement(img, 0)))
+}
+
+func imagePlacement(img *image.RGBA, scale float64) mygo.Rectangle {
 	cur := mygo.Screen.CursorScreenPoint()
 	d := mygo.Screen.DisplayNearestPoint(cur)
-	scale := d.ScaleFactor
+	if scale <= 0 {
+		scale = d.ScaleFactor
+	}
 	if scale <= 0 {
 		scale = 1
 	}
@@ -461,7 +534,7 @@ func (a *app) pinClipboard() {
 	at := mygo.Rectangle{Width: max(1, int(w)), Height: max(1, int(h))}
 	at.X = clampInt(cur.X-at.Width/2, area.X, area.X+area.Width-at.Width)
 	at.Y = clampInt(cur.Y-at.Height/2, area.Y, area.Y+area.Height-at.Height)
-	a.pins = append(a.pins, newPin(a, img, at))
+	return at
 }
 
 func (a *app) closePins() {
@@ -478,19 +551,8 @@ func (a *app) removeOCR(o *ocrWindow) {
 	a.ocrs = slices.DeleteFunc(a.ocrs, func(q *ocrWindow) bool { return q == o })
 }
 
-// notify presents lightweight, non-focus-stealing feedback (hooked by Toast
-// HUD in later work, and injectable in tests).
 func (a *app) notify(title, body string) {
-	if a.notifyFn != nil {
-		a.notifyFn(title, body)
-		return
-	}
-	if body != "" {
-		log.Printf("%s: %s", title, body)
-	} else {
-		log.Printf("%s", title)
-	}
-	mygo.RunOnMain(func() { a.showNotice(title, body) })
+	a.toast(toastReq{Text: title, Detail: body})
 }
 
 func (a *app) writeClipboardText(text string) {
@@ -501,23 +563,9 @@ func (a *app) writeClipboardText(text string) {
 	mygo.Clipboard.WriteText(text)
 }
 
-// fail reports an error in a dialog, without blocking the caller.
 func (a *app) fail(title string, err error) {
 	log.Printf("%s: %v", title, err)
-	a.alert(title, err.Error())
-}
-
-func (a *app) alert(title, detail string) {
-	go func() {
-		mygo.App.Focus()
-		_, _ = mygo.Dialog.Message(mygo.MessageOptions{
-			Type:    mygo.MessageWarning,
-			Title:   title,
-			Message: title,
-			Detail:  detail,
-			Buttons: []string{"好"},
-		})
-	}()
+	a.toast(toastReq{Text: title, Detail: err.Error(), Kind: toastError})
 }
 
 // encodePNG encodes img, marked as sRGB, which its pixels are in (see

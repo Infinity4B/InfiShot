@@ -26,7 +26,7 @@ const (
 // open leaves the overlay frozen.
 //
 // Each show call retains its own NSSavePanel and returns a handle for it, so
-// different images can have save panels open simultaneously while repeated ⌘S
+// different images can have save panels open simultaneously while repeated ⇧⌘S
 // on the same image focuses its existing panel. All methods must be called on
 // the main thread.
 type darwinSavePanel struct{}
@@ -69,17 +69,17 @@ func (darwinSavePanel) show(opts saveOptions, done func(path string, err error))
 		}
 		macos.Send(panel, "setCanCreateDirectories:", true)
 		if utClass := macos.Class("UTType"); utClass != 0 {
-			if pngType := macos.Send(utClass, "typeWithFilenameExtension:", macos.String("png")); pngType != 0 {
-				arr := macos.Send(macos.Class("NSArray"), "arrayWithObject:", pngType)
+			if fileType := macos.Send(utClass, "typeWithFilenameExtension:", macos.String(opts.ext)); fileType != 0 {
+				arr := macos.Send(macos.Class("NSArray"), "arrayWithObject:", fileType)
 				macos.Send(panel, "setAllowedContentTypes:", arr)
 			}
 		} else {
-			macos.Send(panel, "setAllowedFileTypes:", macos.Strings([]string{"png"}))
+			macos.Send(panel, "setAllowedFileTypes:", macos.Strings([]string{opts.ext}))
 		}
 
 		// Retain the autoreleased panel until its completion handler runs so
 		// it stays alive across run-loop turns and can be brought forward on
-		// repeated ⌘S for the same image.
+		// repeated ⇧⌘S for the same image.
 		macos.Send(panel, "retain")
 		handle = &darwinSaveHandle{panel: panel}
 

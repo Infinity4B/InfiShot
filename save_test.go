@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 type fakeSaveHandle struct {
@@ -125,6 +128,7 @@ func TestSavePanelSyncErrorResetsState(t *testing.T) {
 	fake := &fakeSavePanel{syncErr: errors.New("panel failed")}
 	a := &app{
 		cfg:       config{SaveDir: t.TempDir()},
+		notifyFn:  func(string, string) {},
 		savePanel: fake,
 	}
 	imgA := image.NewRGBA(image.Rect(0, 0, 1, 1))
@@ -174,5 +178,116 @@ func TestWriteSavedPNG(t *testing.T) {
 	r, g, b, _ := back.At(0, 0).RGBA()
 	if r>>8 != 12 || g>>8 != 34 || b>>8 != 56 {
 		t.Fatalf("decoded pixel = (%d,%d,%d), want (12,34,56)", r>>8, g>>8, b>>8)
+	}
+}
+
+func TestEnsureExt(t *testing.T) {
+	for _, tc := range [][3]string{{"shot", "jpg", "shot.jpg"}, {"shot.JPEG", "jpg", "shot.JPEG"}, {"shot.WEBP", ".webp", "shot.WEBP"}, {"a.png", "webp", "a.png.webp"}, {"", "jpg", ""}} {
+		if got := ensureExt(tc[0], tc[1]); got != tc[2] {
+			t.Errorf("%q: %q", tc, got)
+		}
+	}
+}
+
+func TestOverlaySaveShortcuts(t *testing.T) {
+	for _, ask := range []bool{false, true} {
+		o, tt := testOverlay()
+		fake := &fakeSavePanel{}
+		dir := filepath.Join(t.TempDir(), "new")
+		a := o.a
+		a.cfg = defaultConfig()
+		a.cfg.SaveDir = dir
+		a.cfg.FilenameTemplate = "shot_{w}x{h}"
+		a.cfg.Downsample1x = true
+		a.cfg.ExportFormat = "jpg"
+		a.savePanel = fake
+		a.history.setLimit(2)
+		defer a.history.clear()
+		updates := make(chan func(), 2)
+		a.dispatch = func(fn func()) { updates <- fn }
+		done := make(chan string, 1)
+		a.notifyFn = func(title, detail string) { done <- title + " " + detail }
+		tt.ClickAt(100, 60)
+		if _, ok := tt.Find("保存选项"); !ok {
+			t.Fatal("missing save menu")
+		}
+		name := "shot_200x100.jpg"
+		if ask {
+			tt.Key(ui.Cmd|ui.Shift, ui.KeyS)
+			if len(fake.handles) != 1 {
+				t.Fatal("missing panel")
+			}
+			h := fake.handles[0]
+			if h.opts.name != name || h.opts.ext != "jpg" || h.opts.format != "jpg" {
+				t.Fatal(h.opts)
+			}
+			a.cfg.ExportFormat = "webp"
+			h.done(filepath.Join(dir, "chosen"), nil)
+			name = "chosen.jpg"
+		} else {
+			tt.Key(ui.Cmd, ui.KeyS)
+			if len(fake.handles) != 0 {
+				t.Fatal("unexpected panel")
+			}
+		}
+		for range 2 {
+			select {
+			case fn := <-updates:
+				fn()
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing save or tray refresh")
+			}
+		}
+		shots := a.history.snapshot()
+		if len(shots) != 1 || shots[0].scale != 2 || shots[0].width != 400 || shots[0].height != 200 {
+			t.Fatal("history must keep the Retina original")
+		}
+		original, err := os.ReadFile(shots[0].path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size, err := png.DecodeConfig(bytes.NewReader(original))
+		if err != nil || size.Width != 400 || size.Height != 200 {
+			t.Fatal(size, err)
+		}
+		select {
+		case msg := <-done:
+			if msg != "已保存截图 "+name {
+				t.Fatal(msg)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("save timed out")
+		}
+		if len(a.recentDirs) != 1 || a.recentDirs[0] != dir {
+			t.Fatal(a.recentDirs)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil || format != "jpeg" || cfg.Width != 200 || cfg.Height != 100 {
+			t.Fatal(cfg, format, err)
+		}
+	}
+}
+
+func TestSaveMenuFormatAndRecentDirs(t *testing.T) {
+	a := &app{cfg: defaultConfig(), cfgPath: filepath.Join(t.TempDir(), "config.json"), notifyFn: func(string, string) {}}
+	o := &overlay{a: a}
+	for _, d := range []string{"one", "two", "three", "four", "five", "six", "three"} {
+		a.saved(filepath.Join(d, "shot.png"))
+	}
+	if got := strings.Join(a.recentDirs, ","); got != "three,six,five,four,two" {
+		t.Fatal(got)
+	}
+	for _, item := range o.saveMenu().Items() {
+		if item.Label == "WebP" {
+			item.Click(item, nil)
+		}
+	}
+	cfg, _, err := loadConfig(a.cfgPath)
+	if err != nil || cfg.ExportFormat != "webp" || a.cfg.ExportFormat != cfg.ExportFormat {
+		t.Fatal(cfg, err)
 	}
 }
