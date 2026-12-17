@@ -1,8 +1,9 @@
 package main
 
 import (
+	"math"
+	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -44,19 +45,41 @@ func (a *app) toast(req toastReq) {
 	mygo.RunOnMain(func() { a.hud.show(req) })
 }
 
+func firstLine(s string) string {
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+func toastTextWidth(s string, font ui.Font) float32 {
+	w, _ := ui.ShapeText(firstLine(s), font, 0).Size()
+	return w
+}
+
 func (r toastReq) bounds(area mygo.Rectangle) mygo.Rectangle {
-	w := max(152, 32+max(14*utf8.RuneCountInString(r.Text), 12*utf8.RuneCountInString(r.Detail)))
+	contentW := toastTextWidth(r.Text, ui.Font{Size: 13, Weight: 700})
+	if r.Detail != "" {
+		contentW = max(contentW, toastTextWidth(r.Detail, ui.Font{Size: 11, Weight: 400}))
+	}
+	if r.Swatch != nil {
+		contentW += 28 + 10
+	}
+	if r.OnAction != nil {
+		// ui.Button's horizontal padding: Space(3.5)*2, plus 1pt border per side.
+		btnW := toastTextWidth(r.ActionLabel, ui.Font{Size: 13, Weight: 400}) + 2*14 + 2
+		contentW += 10 + btnW
+	}
+	w := int(math.Ceil(float64(contentW))) + 2*14 + 2
+	w = max(128, w)
+	if w%2 != 0 {
+		w++
+	}
+	w = min(w, 500, area.Width)
 	h := 46
 	if r.Detail != "" {
 		h = 62
 	}
-	if r.Swatch != nil {
-		w += 40
-	}
-	if r.OnAction != nil {
-		w += 44 + 14*utf8.RuneCountInString(r.ActionLabel)
-	}
-	w = min(w, 500, area.Width)
 	return mygo.Rectangle{X: area.X + (area.Width-w)/2, Y: area.Y + max(0, area.Height-h-48), Width: w, Height: h}
 }
 
@@ -161,17 +184,32 @@ func (n *toastHUD) view(c *ui.Context) {
 	if r.Kind == toastError {
 		fg = ui.RGB(255, 153, 142)
 	}
-	ui.Row(c).Fill().PaddingX(14).Gap(10).AlignItems(ui.Center).Background(ui.RGB(30, 30, 30)).Children(func() {
+	pureText := r.Swatch == nil && r.OnAction == nil
+	row := ui.Row(c).Fill().PaddingX(14).Gap(10).AlignItems(ui.Center).Background(ui.RGB(30, 30, 30))
+	if pureText || r.Swatch != nil {
+		row.Justify(ui.Center)
+	}
+	row.Children(func() {
 		if r.Swatch != nil {
-			ui.Box(c).Size(28, 28).Radius(6).Background(*r.Swatch).Border(1, ui.RGBA(255, 255, 255, 0.35))
+			ui.Box(c).Size(28, 28).Shrink(0).Radius(6).Background(*r.Swatch).Border(1, ui.RGBA(255, 255, 255, 0.35))
 		}
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(2).Children(func() {
-			ui.Text(c, r.Text).FontSize(13).Bold().TextColor(fg).MaxLines(1)
+		col := ui.Column(c).Shrink(1).MinWidth(0).Gap(2)
+		if pureText || r.OnAction != nil {
+			col.Grow(1)
+		}
+		col.Children(func() {
+			text := ui.Text(c, r.Text).FontSize(13).Bold().TextColor(fg).MaxLines(1)
+			if pureText {
+				text.TextAlign(ui.Center)
+			}
 			if r.Detail != "" {
-				ui.Text(c, r.Detail).FontSize(11).TextColor(ui.RGB(210, 210, 210)).MaxLines(1)
+				detail := ui.Text(c, r.Detail).FontSize(11).TextColor(ui.RGB(210, 210, 210)).MaxLines(1)
+				if pureText {
+					detail.TextAlign(ui.Center)
+				}
 			}
 		})
-		if r.OnAction != nil && ui.Button(c, r.ActionLabel).Clicked() {
+		if r.OnAction != nil && ui.Button(c, r.ActionLabel).FontSize(13).Shrink(0).Clicked() {
 			n.hide()
 			r.OnAction()
 		}
