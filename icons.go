@@ -5,6 +5,13 @@ import "github.com/egoist/mygo/ui"
 // The toolbar's icons: strokes on a 24 × 24 grid, which ui.Icon tints with
 // the color of the text.
 var (
+	iconPinGrip   = icon(`<path d="M9 5v1m6-1v1M9 11v1m6-1v1M9 17v1m6-1v1"/>`)
+	iconPinCrop   = icon(`<path d="M6 3v15h15M3 6h15v15"/>`)
+	iconPinCopy   = icon(`<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M5 16H3V3h12v2"/>`)
+	iconPinRotate = icon(`<path d="M20 9a8 8 0 1 0 0 6M20 3v6h-6"/>`)
+	iconPinFlip   = icon(`<path d="M12 2v20M8 6v12H2zM16 6v12h6z"/>`)
+	iconPinFit    = icon(`<path d="M3 8V4h5m8 0h5v4M3 16v4h5m8 0h5v-4"/><rect x="7" y="8" width="10" height="8"/>`)
+	iconPinGhost  = icon(`<path d="M4 20V10a8 8 0 0 1 16 0v10l-4-3-4 4-4-4zM9 10v1m6-1v1"/>`)
 	iconStep      = icon(`<circle cx="12" cy="12" r="9"/><path d="M9 10l3-3v10m-3 0h6"/>`)
 	iconLine      = icon(`<path d="M4 20L20 4"/>`)
 	iconSpotlight = icon(`<path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/><circle cx="12" cy="12" r="4"/>`)
