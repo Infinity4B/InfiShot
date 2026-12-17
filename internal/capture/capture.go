@@ -44,6 +44,10 @@ type Window struct {
 // process's own. Windows without a listing backend return none.
 func Windows() ([]Window, error) { return windows() }
 
+// HasOwnPopupMenu reports whether this process currently has a visible pop-up
+// menu window on screen (e.g. a tray dropdown menu).
+func HasOwnPopupMenu() bool { return hasOwnPopupMenu() }
+
 // Crop copies the part r of img (in img's pixels, clamped to its bounds)
 // into an image of its own, so the result keeps no reference to img.
 func Crop(img image.Image, r image.Rectangle) *image.RGBA {

@@ -48,11 +48,21 @@ type app struct {
 	recentDirs []string
 	exportSeq  int
 	dispatch   func(func()) // main-thread dispatcher in headless tests
+	delay      *delayBadge
+	lastSel    lastSelection
 	// Optional hooks for deterministic unit tests; nil uses production behavior.
-	notifyFn      func(title, body string)
-	ocrRecognize  func(img []byte, langs ...string) (ocr.Result, error)
-	clipboardText func(text string)
-	openOCR       func(img *image.RGBA, near mygo.Rectangle, prefilled *ocrOutcome)
+	toastFn         func(req toastReq)
+	notifyFn        func(title, body string)
+	ocrRecognize    func(img []byte, langs ...string) (ocr.Result, error)
+	clipboardText   func(text string)
+	openOCR         func(img *image.RGBA, near mygo.Rectangle, prefilled *ocrOutcome)
+	displaysFn      func() []mygo.Display
+	cursorFn        func() mygo.Point
+	takeRegionFn    func(capture.Rect) (*image.RGBA, error)
+	useFn           func(act action, img *image.RGBA, at mygo.Rectangle, invertOCR bool, scale float64)
+	startCaptureFn  func(ocrOnly bool)
+	mayCaptureFn    func() bool
+	hasOwnPopupMenu func() bool
 	// grantedAtStart is whether the app had the Screen Recording
 	// permission when it started: macOS lets it capture only then.
 	grantedAtStart bool
@@ -78,6 +88,9 @@ func (a *app) ready() {
 		"captureShortcut":      func() { a.capture(false) },
 		"ocrShortcut":          func() { a.capture(true) },
 		"pinClipboardShortcut": a.pinClipboard,
+		"fullscreenShortcut":   a.captureFullscreen,
+		"lastRegionShortcut":   a.captureLastRegion,
+		"delayCaptureShortcut": a.triggerDelayCapture,
 	})
 	a.shortcuts.Reconcile(a.cfg)
 
@@ -106,6 +119,9 @@ func (a *app) ready() {
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		a.flushAnnotationStyle()
 		ocr.CloseWorker()
+		if a.delay != nil {
+			a.delay.close()
+		}
 		a.hud.close()
 		a.history.setLimit(0)
 		dragFiles.close()
@@ -215,19 +231,42 @@ func (a *app) openConfig() {
 	}
 }
 
+const (
+	menuClosePollInterval = 15 * time.Millisecond
+	menuCloseTimeout      = 250 * time.Millisecond
+)
+
+// afterMenuClosed waits until the app's popup menu window disappears (polling
+// every 15ms with a 250ms safety cap) and then runs fn on the main thread.
+func (a *app) afterMenuClosed(fn func()) {
+	hasPopup := a.hasOwnPopupMenu
+	if hasPopup == nil {
+		hasPopup = capture.HasOwnPopupMenu
+	}
+	go func() {
+		waitMenuClosed(hasPopup, menuClosePollInterval, menuCloseTimeout)
+		mygo.RunOnMain(fn)
+	}()
+}
+
 func (a *app) menu() *mygo.Menu {
 	later := func(fn func()) func(*mygo.MenuItem, *mygo.Window) {
 		// Let the menu close before the screen is captured.
 		return func(*mygo.MenuItem, *mygo.Window) {
-			go func() {
-				time.Sleep(250 * time.Millisecond)
-				mygo.RunOnMain(fn)
-			}()
+			a.afterMenuClosed(fn)
 		}
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "截图", Accelerator: a.cfg.CaptureShortcut, Click: later(func() { a.capture(false) })},
+		{Label: "全屏截图", Accelerator: a.cfg.FullscreenShortcut, Click: later(a.captureFullscreen)},
+		{Label: "复截上次区域", Accelerator: a.cfg.LastRegionShortcut, Click: later(a.captureLastRegion)},
+		{Label: "延时截图", Submenu: []*mygo.MenuItem{
+			{Label: "3 秒后截图", Click: func(*mygo.MenuItem, *mygo.Window) { a.startDelayCapture(3) }},
+			{Label: "5 秒后截图", Click: func(*mygo.MenuItem, *mygo.Window) { a.startDelayCapture(5) }},
+			{Label: "10 秒后截图", Click: func(*mygo.MenuItem, *mygo.Window) { a.startDelayCapture(10) }},
+		}},
 		{Label: "截图并识别文字", Accelerator: a.cfg.OCRShortcut, Click: later(func() { a.capture(true) })},
+		mygo.Separator(),
 		{Label: "从剪贴板贴图", Accelerator: a.cfg.PinClipboardShortcut, Click: func(*mygo.MenuItem, *mygo.Window) { a.pinClipboard() }},
 		a.historyMenu(),
 		{Label: "关闭所有贴图", Click: func(*mygo.MenuItem, *mygo.Window) { a.closePins() }},
@@ -246,10 +285,131 @@ func (a *app) menu() *mygo.Menu {
 	})
 }
 
+func (a *app) displays() []mygo.Display {
+	if a.displaysFn != nil {
+		return a.displaysFn()
+	}
+	return mygo.Screen.Displays()
+}
+
+func (a *app) cursorPoint() mygo.Point {
+	if a.cursorFn != nil {
+		return a.cursorFn()
+	}
+	return mygo.Screen.CursorScreenPoint()
+}
+
+func (a *app) takeRegion() func(capture.Rect) (*image.RGBA, error) {
+	if a.takeRegionFn != nil {
+		return a.takeRegionFn
+	}
+	return capture.Region
+}
+
+func (a *app) startInteractiveCapture(ocrOnly bool) {
+	if a.startCaptureFn != nil {
+		a.startCaptureFn(ocrOnly)
+		return
+	}
+	a.capture(ocrOnly)
+}
+
+func (a *app) cancelDelayCapture() bool {
+	if a.delay == nil {
+		return false
+	}
+	return a.delay.cancel()
+}
+
+// triggerDelayCapture starts a delayed capture with cfg.DelaySeconds, or
+// cancels an active countdown when triggered again.
+func (a *app) triggerDelayCapture() {
+	if a.delay != nil && a.delay.active() {
+		a.delay.cancel()
+		a.notify("已取消延时截图", "")
+		return
+	}
+	a.startDelayCapture(a.configSnapshot().DelaySeconds)
+}
+
+func (a *app) startDelayCapture(seconds int) {
+	if a.screenshot != nil {
+		a.screenshot.focus(a.cursorPoint())
+		return
+	}
+	if !a.mayCapture() {
+		return
+	}
+	if a.delay == nil {
+		a.delay = &delayBadge{a: a}
+	}
+	a.delay.start(seconds, func() {
+		a.startInteractiveCapture(false)
+	})
+}
+
+func (a *app) recordLastSelection(displayBounds mygo.Rectangle, sel rect) {
+	if displayBounds.Width <= 0 || displayBounds.Height <= 0 || sel.W < minSelectionSize || sel.H < minSelectionSize {
+		return
+	}
+	a.lastSel = lastSelection{
+		displayBounds: displayBounds,
+		sel:           sel,
+		valid:         true,
+	}
+}
+
+// captureFullscreen snapshots the display under the cursor and copies it.
+func (a *app) captureFullscreen() {
+	a.cancelDelayCapture()
+	if a.screenshot != nil {
+		a.screenshot.focus(a.cursorPoint())
+		return
+	}
+	if !a.mayCapture() {
+		return
+	}
+	a.hud.hide()
+	shot, err := captureFullscreenDisplay(a.displays(), a.cursorPoint(), a.takeRegion())
+	if err != nil {
+		a.fail("全屏截图失败", err)
+		return
+	}
+	a.useWith(actCopy, shot.img, shot.display.Bounds, false, displayScale(shot.display, shot.img))
+	a.notify("已复制全屏截图", fmt.Sprintf("%d × %d", shot.img.Bounds().Dx(), shot.img.Bounds().Dy()))
+}
+
+// captureLastRegion re-captures the last completed overlay selection on the
+// same display, or falls back to interactive capture if unavailable.
+func (a *app) captureLastRegion() {
+	a.cancelDelayCapture()
+	if a.screenshot != nil {
+		a.screenshot.focus(a.cursorPoint())
+		return
+	}
+	if !a.mayCapture() {
+		return
+	}
+	a.hud.hide()
+	shot, at, scale, reason, err := captureLastRegionFrom(a.lastSel, a.displays(), a.takeRegion())
+	if err != nil {
+		a.fail("复截上次区域失败", err)
+		return
+	}
+	if reason != "" {
+		a.notify("已切换为常规截图", reason)
+		a.startInteractiveCapture(false)
+		return
+	}
+	a.useWith(actCopy, shot, at, false, scale)
+	a.notify("已复截上次区域", fmt.Sprintf("%d × %d", shot.Bounds().Dx(), shot.Bounds().Dy()))
+}
+
 // capture snapshots the available displays and starts one selection session.
 func (a *app) capture(ocrOnly bool) {
+	a.cancelDelayCapture()
 	if a.screenshot != nil {
-		a.screenshot.focus(mygo.Screen.CursorScreenPoint())
+		a.screenshot.focus(a.cursorPoint())
 		return
 	}
 	if !a.mayCapture() {
@@ -261,7 +421,7 @@ func (a *app) capture(ocrOnly bool) {
 	if err != nil {
 		log.Printf("窗口列表: %v", err)
 	}
-	shots, err := captureDisplays(mygo.Screen.Displays(), capture.Region)
+	shots, err := captureDisplays(a.displays(), a.takeRegion())
 	if len(shots) == 0 {
 		if err == nil {
 			err = errors.New("没有可截图的显示器")
@@ -277,7 +437,7 @@ func (a *app) capture(ocrOnly bool) {
 	for _, shot := range shots {
 		s.overlays = append(s.overlays, newOverlay(a, s, shot.display, shot.img, wins, ocrOnly))
 	}
-	s.focus(mygo.Screen.CursorScreenPoint())
+	s.focus(a.cursorPoint())
 }
 
 // mayCapture reports whether the app may capture the screen, and otherwise
@@ -285,6 +445,9 @@ func (a *app) capture(ocrOnly bool) {
 // permission macOS captures the wallpaper and nothing else, and an app
 // that got it after it started must start again.
 func (a *app) mayCapture() bool {
+	if a.mayCaptureFn != nil {
+		return a.mayCaptureFn()
+	}
 	if a.grantedAtStart && screenGranted() {
 		return true
 	}
@@ -300,6 +463,10 @@ func (a *app) use(act action, img *image.RGBA, at mygo.Rectangle) {
 }
 
 func (a *app) useWith(act action, img *image.RGBA, at mygo.Rectangle, invertOCR bool, scale float64) {
+	if a.useFn != nil {
+		a.useFn(act, img, at, invertOCR, scale)
+		return
+	}
 	switch act {
 	case actCopy:
 		e := a.history.reserve(img, scale)

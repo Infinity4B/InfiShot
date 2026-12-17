@@ -87,3 +87,90 @@ func TestToolbarAt(t *testing.T) {
 		t.Errorf("left = %v", x)
 	}
 }
+
+func TestNudgeEdge(t *testing.T) {
+	bounds := rect{0, 0, 400, 300}
+	sel := rect{100, 80, 50, 40}
+
+	// Move in all four directions.
+	if got := nudgeEdge(sel, bounds, -1, 0, nudgeMove); got != (rect{99, 80, 50, 40}) {
+		t.Errorf("move left = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 1, 0, nudgeMove); got != (rect{101, 80, 50, 40}) {
+		t.Errorf("move right = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 0, -1, nudgeMove); got != (rect{100, 79, 50, 40}) {
+		t.Errorf("move up = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 0, 1, nudgeMove); got != (rect{100, 81, 50, 40}) {
+		t.Errorf("move down = %+v", got)
+	}
+	// Move clamps at bounds without shrinking size.
+	if got := nudgeEdge(rect{0, 0, 50, 40}, bounds, -5, -5, nudgeMove); got != (rect{0, 0, 50, 40}) {
+		t.Errorf("move clamp top-left = %+v", got)
+	}
+	if got := nudgeEdge(rect{350, 260, 50, 40}, bounds, 5, 5, nudgeMove); got != (rect{350, 260, 50, 40}) {
+		t.Errorf("move clamp bottom-right = %+v", got)
+	}
+
+	// Expand each of the four edges outward by 1pt.
+	if got := nudgeEdge(sel, bounds, -1, 0, nudgeExpand); got != (rect{99, 80, 51, 40}) {
+		t.Errorf("expand left = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 1, 0, nudgeExpand); got != (rect{100, 80, 51, 40}) {
+		t.Errorf("expand right = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 0, -1, nudgeExpand); got != (rect{100, 79, 50, 41}) {
+		t.Errorf("expand top = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 0, 1, nudgeExpand); got != (rect{100, 80, 50, 41}) {
+		t.Errorf("expand bottom = %+v", got)
+	}
+	// Expand clamps to bounds.
+	if got := nudgeEdge(rect{0, 0, 400, 300}, bounds, -1, -1, nudgeExpand); got != (rect{0, 0, 400, 300}) {
+		t.Errorf("expand clamp top-left = %+v", got)
+	}
+	if got := nudgeEdge(rect{0, 0, 400, 300}, bounds, 1, 1, nudgeExpand); got != (rect{0, 0, 400, 300}) {
+		t.Errorf("expand clamp bottom-right = %+v", got)
+	}
+
+	// Shrink each of the four edges inward by 1pt.
+	if got := nudgeEdge(sel, bounds, -1, 0, nudgeShrink); got != (rect{101, 80, 49, 40}) {
+		t.Errorf("shrink left = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 1, 0, nudgeShrink); got != (rect{100, 80, 49, 40}) {
+		t.Errorf("shrink right = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 0, -1, nudgeShrink); got != (rect{100, 81, 50, 39}) {
+		t.Errorf("shrink top = %+v", got)
+	}
+	if got := nudgeEdge(sel, bounds, 0, 1, nudgeShrink); got != (rect{100, 80, 50, 39}) {
+		t.Errorf("shrink bottom = %+v", got)
+	}
+
+	// Minimum 2x2 size protection on shrink from every side.
+	tiny := rect{100, 80, 2, 2}
+	for _, tc := range []struct {
+		name   string
+		dx, dy float32
+	}{
+		{"left", -1, 0},
+		{"right", 1, 0},
+		{"top", 0, -1},
+		{"bottom", 0, 1},
+		{"large-left", -10, 0},
+		{"large-bottom", 0, 10},
+	} {
+		if got := nudgeEdge(tiny, bounds, tc.dx, tc.dy, nudgeShrink); got != tiny {
+			t.Errorf("shrink tiny %s = %+v, want %+v", tc.name, got, tiny)
+		}
+	}
+	// Shrinking a 3x3 box stops cleanly at 2x2.
+	small := rect{100, 80, 3, 3}
+	if got := nudgeEdge(small, bounds, -5, 0, nudgeShrink); got != (rect{101, 80, 2, 3}) {
+		t.Errorf("shrink 3x3 left = %+v", got)
+	}
+	if got := nudgeEdge(small, bounds, 0, 5, nudgeShrink); got != (rect{100, 80, 3, 2}) {
+		t.Errorf("shrink 3x3 bottom = %+v", got)
+	}
+}
