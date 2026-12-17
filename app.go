@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -21,8 +22,8 @@ import (
 	"github.com/Infinity4B/infishot/internal/capture"
 )
 
-// app holds InfiShot's state. Everything here runs on the main thread:
-// the tray's and the shortcuts' callbacks, and the windows' views.
+// Native callbacks and views run on the main thread. Only annotation
+// preferences and their deferred writes may run off that thread.
 type app struct {
 	cfg        config
 	cfgPath    string
@@ -30,7 +31,11 @@ type app struct {
 	screenshot *captureSession
 	pins       []*pin
 	ocrs       []*ocrWindow
-	failed     []string // shortcuts that could not be registered
+	shortcuts  *shortcutManager
+	settings   *settingsWindow
+	configMu   sync.Mutex // serializes style changes, timer and settings writes
+	configErr  error
+	styleTimer *time.Timer
 	welcome    *welcome
 	// saves tracks open save panels keyed by image, so repeated ⌘S on the same
 	// image focuses its panel while a different image opens its own panel.
@@ -43,51 +48,151 @@ type app struct {
 }
 
 func (a *app) ready() {
-	cfg, path, err := loadConfig()
+	path, err := configPath()
+	a.cfg, a.cfgPath = defaultConfig(), path
+	if err == nil {
+		var warnings []string
+		a.cfg, warnings, err = loadConfig(path)
+		for _, msg := range warnings {
+			log.Printf("配置文件 %s: %s", path, msg)
+		}
+	}
+	a.configErr = err
 	if err != nil {
-		log.Printf("配置文件 %s: %v（使用默认配置）", path, err)
+		log.Printf("暂停写入配置 %s: %v", path, err)
 	}
-	a.cfg, a.cfgPath = cfg, path
 	a.grantedAtStart = screenGranted()
-
-	for _, s := range []struct {
-		acc string
-		fn  func()
-	}{
-		{a.cfg.CaptureShortcut, func() { a.capture(false) }},
-		{a.cfg.OCRShortcut, func() { a.capture(true) }},
-		{a.cfg.PinShortcut, a.pinClipboard},
-	} {
-		if s.acc == "" {
-			continue
-		}
-		if err := mygo.GlobalShortcut.Register(s.acc, s.fn); err != nil {
-			log.Printf("快捷键 %s: %v", s.acc, err)
-			a.failed = append(a.failed, s.acc)
-		}
-	}
+	a.shortcuts = newShortcutManager(mygo.GlobalShortcut, map[string]func(){
+		"captureShortcut":      func() { a.capture(false) },
+		"ocrShortcut":          func() { a.capture(true) },
+		"pinClipboardShortcut": a.pinClipboard,
+	})
+	a.shortcuts.Reconcile(a.cfg)
 
 	a.tray, err = mygo.NewTray(mygo.TrayOptions{
 		ID:             "infishot",
 		Icon:           trayIcon(),
 		IconIsTemplate: true,
 		ToolTip:        "InfiShot 截图",
-		Menu:           a.menu(),
+		Menu:           a.trayMenu(),
 	})
 	if err != nil {
 		log.Fatal("托盘图标: ", err)
 	}
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { a.tray.Destroy() })
+	a.tray.OnClick(func() {
+		if a.cfg.TrayClickCapture {
+			a.capture(false)
+		}
+	})
+	a.tray.OnRightClick(func() {
+		if a.cfg.TrayClickCapture {
+			a.tray.SetMenu(a.menu())
+			a.tray.PopUpMenu()
+			a.tray.SetMenu(a.trayMenu())
+		}
+	})
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { a.flushAnnotationStyle(); a.tray.Destroy() })
 
 	// Set up before the first capture: the permission, then the shortcuts.
 	if !a.grantedAtStart || !a.welcomed() {
 		a.openWelcome()
 	}
 
-	if len(a.failed) > 0 {
-		a.alert("部分快捷键不可用",
-			"以下快捷键已被其他应用占用："+strings.Join(a.failed, "、")+
-				"\n\n可以在托盘菜单「打开配置文件」中修改，重启 InfiShot 后生效。")
+	var failed []string
+	for _, s := range shortcutSpecs {
+		if st := a.shortcuts.status[s.id]; st.detail != "" {
+			failed = append(failed, s.label+" · "+st.detail)
+		}
+	}
+	if len(failed) > 0 {
+		a.alert("部分快捷键不可用", strings.Join(failed, "\n")+"\n请在「设置 → 快捷键」中修改。")
+	}
+}
+
+// MyGo delivers OnClick only when no menu is attached.
+func (a *app) trayMenu() *mygo.Menu {
+	if a.cfg.TrayClickCapture {
+		return nil
+	}
+	return a.menu()
+}
+
+func (a *app) configSnapshot() config {
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	return a.cfg
+}
+
+// Called on the main thread with configMu held so a concurrent style
+// update cannot be lost between copying and replacing the configuration.
+func (a *app) applyConfig(next config) {
+	next.normalize()
+	a.cfg = next
+	if a.shortcuts != nil {
+		a.shortcuts.Reconcile(next)
+	}
+	if a.tray != nil {
+		a.tray.SetMenu(a.trayMenu())
+	}
+}
+
+func (a *app) updateConfig(edit func(*config)) error {
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	next := a.cfg
+	edit(&next)
+	a.applyConfig(next)
+	return a.persistLocked()
+}
+
+func (a *app) persistLocked() error {
+	if a.configErr != nil {
+		return a.configErr
+	}
+	return saveConfig(a.cfgPath, a.cfg)
+}
+
+func (a *app) rememberAnnotationStyle(colorIdx, sizeIdx int) {
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	if !a.cfg.RememberAnnotateStyle {
+		return
+	}
+	a.cfg.LastAnnotateColor = clampInt(colorIdx, 0, len(palette)-1)
+	a.cfg.LastAnnotateSize = clampInt(sizeIdx, 0, len(sizes[toolRect])-1)
+	if a.styleTimer != nil {
+		a.styleTimer.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(350*time.Millisecond, func() {
+		a.configMu.Lock()
+		defer a.configMu.Unlock()
+		if a.styleTimer == timer {
+			a.flushStyleLocked()
+		}
+	})
+	a.styleTimer = timer
+}
+
+func (a *app) flushAnnotationStyle() {
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	a.flushStyleLocked()
+}
+func (a *app) flushStyleLocked() {
+	if a.styleTimer == nil {
+		return
+	}
+	a.styleTimer.Stop()
+	a.styleTimer = nil
+	if err := a.persistLocked(); err != nil {
+		log.Printf("保存标注样式: %v", err)
+	}
+}
+
+func (a *app) openConfig() {
+	if err := mygo.Shell.OpenPath(a.cfgPath); err != nil {
+		a.fail("无法打开配置文件", err)
 	}
 }
 
@@ -104,16 +209,13 @@ func (a *app) menu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "截图", Accelerator: a.cfg.CaptureShortcut, Click: later(func() { a.capture(false) })},
 		{Label: "截图并识别文字", Accelerator: a.cfg.OCRShortcut, Click: later(func() { a.capture(true) })},
-		{Label: "从剪贴板贴图", Accelerator: a.cfg.PinShortcut, Click: func(*mygo.MenuItem, *mygo.Window) { a.pinClipboard() }},
+		{Label: "从剪贴板贴图", Accelerator: a.cfg.PinClipboardShortcut, Click: func(*mygo.MenuItem, *mygo.Window) { a.pinClipboard() }},
 		{Label: "关闭所有贴图", Click: func(*mygo.MenuItem, *mygo.Window) { a.closePins() }},
 		mygo.Separator(),
-		{Label: "打开配置文件…", Click: func(*mygo.MenuItem, *mygo.Window) {
-			if err := mygo.Shell.OpenPath(a.cfgPath); err != nil {
-				a.fail("无法打开配置文件", err)
-			}
-		}},
+		{Label: "设置…", Accelerator: "Cmd+,", Click: func(*mygo.MenuItem, *mygo.Window) { a.openSettings() }},
+		{Label: "打开配置文件…", Click: func(*mygo.MenuItem, *mygo.Window) { a.openConfig() }},
 		{Label: "打开截图文件夹", Click: func(*mygo.MenuItem, *mygo.Window) {
-			dir := a.cfg.saveDir()
+			dir := a.configSnapshot().saveDir()
 			_ = os.MkdirAll(dir, 0o755)
 			if err := mygo.Shell.OpenPath(dir); err != nil {
 				a.fail("无法打开文件夹", err)
@@ -248,7 +350,7 @@ func (a *app) saveOnMain(img *image.RGBA) {
 		a.lowerPins()
 	}
 
-	dir := a.cfg.saveDir()
+	dir := a.configSnapshot().saveDir()
 	_ = os.MkdirAll(dir, 0o755)
 	opts := saveOptions{
 		title: "保存截图",
