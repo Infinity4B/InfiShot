@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/png"
 	"math"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Infinity4B/infishot/internal/capture"
+	"github.com/Infinity4B/infishot/internal/ocr"
 )
 
 // action is what to do with a selection.
@@ -74,15 +76,10 @@ type overlay struct {
 	shiftDownAt        time.Time
 	shiftUsedWithOther bool
 
-	// Annotations.
-	tool     tool
-	color    int // in palette
-	size     int // small, medium or large: in sizes
-	shapes   []*shape
-	drawing  *shape // the shape being drawn
-	editing  *shape // the text being typed, not in shapes yet
-	editText string
-	mosaic   mosaics
+	annotationCanvas
+	size       int // initial size index before the canvas attaches
+	redacting  bool
+	redactNote string
 }
 
 func newOverlay(a *app, session *captureSession, d mygo.Display, img *image.RGBA, wins []capture.Window, ocrOnly bool) *overlay {
@@ -97,7 +94,7 @@ func newOverlay(a *app, session *captureSession, d mygo.Display, img *image.RGBA
 		ocrOnly: ocrOnly,
 		size:    1,
 	}
-	o.mosaic = mosaics{img: img, scale: o.scale}
+	cfg := a.configSnapshot()
 	screen := rect{W: float32(b.Width), H: float32(b.Height)}
 	for _, w := range wins {
 		// Application windows (layer 0) and the menu bar (24, 25); not the
@@ -110,8 +107,7 @@ func newOverlay(a *app, session *captureSession, d mygo.Display, img *image.RGBA
 			o.windows = append(o.windows, r)
 		}
 	}
-	snap := a.configSnapshot().Snap
-	if snap {
+	if cfg.Snap {
 		o.setElements(nil)
 	} else {
 		o.snapDisabled = true
@@ -145,7 +141,7 @@ func newOverlay(a *app, session *captureSession, d mygo.Display, img *image.RGBA
 		o.done = true
 		session.windowClosed(o)
 	})
-	if snap {
+	if cfg.Snap {
 		go func() {
 			els := detectElements(img, o.scale)
 			o.win.Update(func() {
@@ -180,131 +176,75 @@ var toolKeys = []struct {
 	{toolRect, ui.KeyR, "rect", iconRect, "矩形 (R)"},
 	{toolEllipse, ui.KeyE, "ellipse", iconEllipse, "椭圆 (E)"},
 	{toolArrow, ui.KeyA, "arrow", iconArrow, "箭头 (A)"},
+	{toolLine, ui.KeyL, "line", iconLine, "直线 (L)"},
+	{toolStep, ui.KeyN, "step", iconStep, "步骤序号 (N)"},
+	{toolSpotlight, ui.KeyK, "spotlight", iconSpotlight, "聚光灯 (K)"},
 	{toolPen, ui.KeyP, "pen", iconPen, "画笔 (P)"},
 	{toolMarker, ui.KeyM, "marker", iconMarker, "荧光笔 (M)"},
 	{toolMosaic, ui.KeyX, "mosaic", iconMosaic, "马赛克 (X)"},
+	{toolBlur, ui.KeyB, "blur", iconBlur, "高斯模糊 (B)"},
+	{toolEraser, ui.KeyD, "eraser", iconEraser, "橡皮擦 (D)"},
 	{toolText, ui.KeyT, "text", iconText, "文字 (T)"},
 }
 
 // idle reports whether no drag or typing is in progress, when the
 // toolbar and the shortcuts work.
 func (o *overlay) idle() bool {
-	return o.grab == handleNone && o.drawing == nil && o.editing == nil
+	return !o.redacting && o.grab == handleNone && !o.busy() && o.editing == nil
 }
 
 func (o *overlay) view(c *ui.Context) {
+	if o.annotationCanvas.img == nil {
+		o.annotationCanvas = newAnnotationCanvas(o.img, o.scale, o.sel)
+		o.strokeWidth = o.size
+		if o.a != nil {
+			cfg := o.a.configSnapshot()
+			if cfg.RememberAnnotateStyle {
+				o.color = clampInt(cfg.LastAnnotateColor, 0, len(palette)-1)
+				o.strokeWidth = clampInt(cfg.LastAnnotateSize, 0, 2)
+			}
+			o.remember = o.a.rememberAnnotationStyle
+		}
+	}
+	o.annotationCanvas.bounds = o.sel
 	if o.editing != nil {
 		// Esc ends the text, not the capture; Enter ends it in the input.
 		c.OnShortcut(0, ui.KeyEscape, o.commitText)
-	} else {
-		c.OnShortcut(0, ui.KeyEscape, o.cancel)
-	}
-	// The keys check the state as they come rather than as the view last
-	// built: a key pressed right after the mouse let go of a stroke comes
-	// before the next frame.
-	when := func(ok func() bool, fn func()) func() {
-		return func() {
-			if ok() {
-				o.shiftUsedWithOther = true
-				fn()
-			}
-		}
-	}
-	if o.editing == nil && !o.ocrOnly {
-		// Without a selection they take what is highlighted: the window
-		// under the pointer, or the display.
-		for _, s := range []struct {
-			mods   ui.Modifiers
-			key    ui.Key
-			act    action
-			invert bool
-		}{
-			{0, ui.KeyEnter, actCopy, false},
-			{ui.Cmd, ui.KeyC, actCopy, false},
-			{ui.Cmd, ui.KeyS, actQuickSave, false},
-			{ui.Cmd | ui.Shift, ui.KeyS, actSaveAs, false},
-			{ui.Cmd, ui.KeyT, actPin, false},
-			{ui.Cmd, ui.KeyO, actOCR, false},
-			{ui.Cmd | ui.Alt, ui.KeyO, actOCR, true},
-		} {
-			c.OnShortcut(s.mods, s.key, when(o.idle, func() { o.captureShortcut(s.act, s.invert) }))
-		}
-		marking := func() bool { return o.has && o.idle() }
-		for _, t := range toolKeys {
-			c.OnShortcut(0, t.key, when(marking, func() { o.pick(t.tool) }))
-		}
-		c.OnShortcut(ui.Cmd, ui.KeyZ, when(o.idle, o.undo))
-
-		// Arrows move the selection 1pt; Shift expands and Option shrinks the
-		// corresponding edge by 1pt.
-		editing := func() bool { return marking() && o.tool == toolNone }
-		for _, k := range []struct {
-			key    ui.Key
-			dx, dy float32
-		}{{ui.KeyLeft, -1, 0}, {ui.KeyRight, 1, 0}, {ui.KeyUp, 0, -1}, {ui.KeyDown, 0, 1}} {
-			c.OnShortcut(0, k.key, when(editing, func() { o.nudge(k.dx, k.dy, nudgeMove) }))
-			c.OnShortcut(ui.Shift, k.key, when(editing, func() { o.nudge(k.dx, k.dy, nudgeExpand) }))
-			c.OnShortcut(ui.Alt, k.key, when(editing, func() { o.nudge(k.dx, k.dy, nudgeShrink) }))
-		}
 	}
 
 	w, h := c.Size()
 	canvas := ui.Box(c.Key("canvas")).Absolute().Top(0).Left(0).Size(w, h).
-		Focusable().FocusRing(false).
+		FocusRing(false).
 		Cursor(o.cursor()).
 		Draw(o.paint).
 		HandleInput(o.input)
-	if o.editing == nil {
-		canvas.Focus()
-	}
 	if o.editing != nil {
 		o.textInput(c)
 	}
-	if o.has && o.grab == handleNone && o.drawing == nil && !o.ocrOnly {
-		o.toolbar(c, w, h)
-	}
-}
-
-// pick chooses a tool to draw with, or lets go of the one chosen.
-func (o *overlay) pick(t tool) {
-	o.commitText()
-	if o.tool == t {
-		o.tool = toolNone
-	} else {
-		o.tool = t
-	}
-}
-
-func (o *overlay) undo() {
-	if o.editing != nil {
-		o.editing = nil
-		return
-	}
-	if n := len(o.shapes); n > 0 {
-		o.shapes = o.shapes[:n-1]
-	}
-}
-
-// commitText ends the text being typed, keeping it unless it is empty.
-func (o *overlay) commitText() {
+	// Reclaim focus after a toolbar click or a submitted text input.
 	if o.editing == nil {
-		return
+		canvas.Focusable().AutoFocus().Focus()
 	}
-	o.editing.text = strings.TrimRight(o.editText, " ")
-	if o.editing.visible() {
-		o.shapes = append(o.shapes, o.editing)
+	if layout, ok := o.layoutToolbar(w, h); ok {
+		o.toolbar(c, layout)
 	}
-	o.editing, o.editText = nil, ""
 }
 
 // textInput is where the text being typed is, drawn as it will be.
 func (o *overlay) textInput(c *ui.Context) {
 	s := o.editing
 	x, y := s.pts[0].X, s.pts[0].Y
+	ink := s.color
+	if s.capsule {
+		ink = contrastInk(s.color)
+	}
 	in := ui.TextInputBase(c.Key("text-input"), &o.editText).Absolute().Left(x).Top(y).
 		Width(max(80, o.sel.right()-x-4)).
-		FontSize(s.size).FontWeight(600).TextColor(s.color).CaretColor(s.color).
-		Label("标注文字").AutoFocus()
+		FontSize(s.size).FontWeight(600).TextColor(ink).CaretColor(ink).
+		Label("标注文字").AutoFocus().Focus()
+	if s.capsule {
+		in.Background(s.color).Radius(s.size)
+	}
 	if in.Submitted() {
 		o.commitText()
 	}
@@ -440,6 +380,11 @@ func (o *overlay) cursor() ui.Cursor {
 		return ui.CursorCrosshair
 	}
 	if o.has {
+		if s := o.selected(); s != nil {
+			if h := hitHandle(s, o.ptr); h != handleNone {
+				return h.cursor()
+			}
+		}
 		return hit(o.sel, o.ptr.X, o.ptr.Y, 6).cursor()
 	}
 	return ui.CursorCrosshair
@@ -458,12 +403,64 @@ func isShiftCode(code ui.KeyCode) bool {
 	return code == ui.CodeShiftLeft || code == ui.CodeShiftRight
 }
 
-func isKeyCode(ev ui.InputEvent, code ui.KeyCode, key ui.Key) bool {
-	return ev.Code == code || (ev.Code == ui.CodeUnknown && (ev.PhysicalKey == key || ev.Key == key))
+// Let the canvas consume object edits before falling back to crop or
+// capture commands. A window shortcut for Cmd+C or arrows would preempt
+// HandleInput, even when a vector is selected.
+func (o *overlay) command(ev ui.InputEvent, key ui.Key) bool {
+	if o.ocrOnly || !o.idle() {
+		return false
+	}
+	if o.has && o.HandleKey(ev) {
+		o.redactNote = ""
+		return true
+	}
+	if dx, dy := arrowDelta(key); dx != 0 || dy != 0 {
+		if !o.has || o.tool != toolNone {
+			return false
+		}
+		switch ev.Mods {
+		case 0:
+			o.nudge(dx, dy, nudgeMove)
+		case ui.Shift:
+			o.nudge(dx, dy, nudgeExpand)
+		case ui.Alt:
+			o.nudge(dx, dy, nudgeShrink)
+		default:
+			return false
+		}
+		return true
+	}
+	switch {
+	case ev.Mods == 0 && key == ui.KeyEnter, ev.Mods == ui.Cmd && key == ui.KeyC:
+		o.captureShortcut(actCopy, false)
+	case ev.Mods == ui.Cmd && key == ui.KeyS:
+		o.captureShortcut(actQuickSave, false)
+	case ev.Mods == ui.Cmd|ui.Shift && key == ui.KeyS:
+		o.captureShortcut(actSaveAs, false)
+	case ev.Mods == ui.Cmd && key == ui.KeyT:
+		o.captureShortcut(actPin, false)
+	case (ev.Mods == ui.Cmd || ev.Mods == ui.Cmd|ui.Alt) && key == ui.KeyO:
+		o.captureShortcut(actOCR, ev.Mods&ui.Alt != 0)
+	default:
+		return false
+	}
+	return true
 }
 
 func (o *overlay) input(ev ui.InputEvent) bool {
 	if o.done {
+		return true
+	}
+	if ev.Kind == ui.InputKeyDown || ev.Kind == ui.InputKeyUp {
+		if o.editing != nil {
+			return false
+		}
+		if ev.Kind == ui.InputKeyDown && ev.Mods == 0 && annotationKey(ev) == ui.KeyEscape {
+			o.cancel()
+			return true
+		}
+	}
+	if o.redacting {
 		return true
 	}
 	switch ev.Kind {
@@ -472,12 +469,24 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 			return true
 		}
 	}
+	o.annotationCanvas.bounds = o.sel
 	pt := ui.Point{X: ev.X, Y: ev.Y}
 	switch ev.Kind {
-	case ui.InputKeyDown:
-		if o.editing != nil {
-			return false
+	case ui.InputPointerDown, ui.InputPointerUp, ui.InputPointerMove, ui.InputScroll:
+		if !o.shiftDownAt.IsZero() && (ev.Kind != ui.InputPointerMove || o.grab != handleNone || o.busy()) {
+			o.shiftUsedWithOther = true
 		}
+		if ev.Kind == ui.InputPointerDown {
+			o.spacePanning = false
+		}
+		if o.has && !o.ocrOnly && o.grab == handleNone && o.HandlePointer(ev) {
+			o.ptr = pt
+			return true
+		}
+	}
+	switch ev.Kind {
+	case ui.InputKeyDown:
+		key := annotationKey(ev)
 		if isShiftCode(ev.Code) {
 			if ev.Repeat {
 				return true
@@ -493,7 +502,7 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 		if !o.shiftDownAt.IsZero() {
 			o.shiftUsedWithOther = true
 		}
-		if isKeyCode(ev, ui.CodeSpace, ui.KeySpace) {
+		if key == ui.KeySpace {
 			if o.grab == handleCreate {
 				if !o.spacePanning {
 					o.spacePanning = true
@@ -504,29 +513,26 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 			return false
 		}
 		if ev.Mods == 0 && !ev.Repeat {
-			switch {
-			case isKeyCode(ev, ui.CodeKeyG, ui.KeyG):
+			switch key {
+			case ui.KeyG:
 				o.toggleSnap()
 				return true
-			case isKeyCode(ev, ui.CodeKeyC, ui.KeyC):
+			case ui.KeyC:
 				if o.magnifying() {
 					o.copyMagnifierColor()
 					return true
 				}
-			case isKeyCode(ev, ui.CodeTab, ui.KeyTab):
+			case ui.KeyTab:
 				if o.magnifying() {
 					o.colorFmt = o.colorFmt.next()
 				}
 				return true
 			}
 		}
-		return false
+		return o.command(ev, key)
 
 	case ui.InputKeyUp:
-		if o.editing != nil {
-			return false
-		}
-		if isKeyCode(ev, ui.CodeSpace, ui.KeySpace) {
+		if annotationKey(ev) == ui.KeySpace {
 			if o.spacePanning {
 				o.spacePanning = false
 				return true
@@ -549,44 +555,23 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 		return false
 
 	case ui.InputScroll:
-		if !o.shiftDownAt.IsZero() {
-			o.shiftUsedWithOther = true
-		}
 		o.ptr = pt
 		o.aim()
 		o.scroll(ev)
 		return true
 
 	case ui.InputPointerMove:
-		if !o.shiftDownAt.IsZero() && (o.grab != handleNone || o.drawing != nil) {
-			o.shiftUsedWithOther = true
-		}
 		o.ptr = pt
 		o.aim()
-		switch {
-		case o.drawing != nil && ev.Button == 0:
-			o.extend(pt, ev.Mods&ui.Shift != 0)
-		case o.grab != handleNone && ev.Button == 0:
+		if o.grab != handleNone && ev.Button == 0 {
 			o.dragTo(pt, ev.Mods)
 		}
 		return true
 
 	case ui.InputPointerDown:
-		if !o.shiftDownAt.IsZero() {
-			o.shiftUsedWithOther = true
-		}
-		o.spacePanning = false
 		o.ptr = pt
 		switch ev.Button {
 		case 0:
-			typing := o.editing != nil
-			o.commitText()
-			if o.tool != toolNone && o.has {
-				if o.sel.contains(pt.X, pt.Y) && !(typing && o.tool == toolText) {
-					o.startShape(pt)
-				}
-				return true
-			}
 			if ev.Clicks >= 2 && o.has && o.sel.contains(pt.X, pt.Y) && !o.ocrOnly {
 				o.finish(actCopy)
 				return true
@@ -604,13 +589,16 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 			}
 			o.grab, o.press, o.orig, o.moved = h, pt, o.sel, false
 		case 1:
+			if o.busy() {
+				return true
+			}
 			// Right-click lets go of the text, of the tool, of the
 			// selection unless marks were made on it, then of the capture.
 			switch {
 			case o.editing != nil:
 				o.commitText()
-			case o.tool != toolNone:
-				o.tool = toolNone
+			case o.tool != toolNone || o.selectedID != 0:
+				o.pick(toolNone)
 			case o.has && len(o.shapes) > 0:
 			case o.has:
 				o.has = false
@@ -621,20 +609,7 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 		return true
 
 	case ui.InputPointerUp:
-		if !o.shiftDownAt.IsZero() {
-			o.shiftUsedWithOther = true
-		}
 		if ev.Button != 0 {
-			return true
-		}
-		if s := o.drawing; s != nil {
-			if !ev.Canceled {
-				o.extend(pt, ev.Mods&ui.Shift != 0)
-				if s.visible() {
-					o.shapes = append(o.shapes, s)
-				}
-			}
-			o.drawing = nil
 			return true
 		}
 		if o.grab == handleNone {
@@ -674,55 +649,6 @@ func (o *overlay) input(ev ui.InputEvent) bool {
 	}
 	return false
 }
-
-// startShape starts drawing with the tool at pt, in the selection.
-func (o *overlay) startShape(pt ui.Point) {
-	s := &shape{tool: o.tool, color: palette[o.color], size: sizes[o.tool][o.size]}
-	switch o.tool {
-	case toolText:
-		// The click is at the middle of the first line.
-		s.pts = []ui.Point{{X: pt.X, Y: pt.Y - s.size*0.7}}
-		o.editing, o.editText = s, ""
-		return
-	case toolPen, toolMarker:
-		s.pts = []ui.Point{pt}
-	default:
-		s.pts = []ui.Point{pt, pt}
-	}
-	o.drawing = s
-}
-
-// extend takes the shape being drawn to pt, kept in the selection. With
-// square, rectangles and ellipses are squares and circles, and arrows
-// point at multiples of 45°.
-func (o *overlay) extend(pt ui.Point, square bool) {
-	s := o.drawing
-	pt.X = clamp(pt.X, o.sel.X, o.sel.right())
-	pt.Y = clamp(pt.Y, o.sel.Y, o.sel.bottom())
-	switch s.tool {
-	case toolPen, toolMarker:
-		last := s.pts[len(s.pts)-1]
-		if abs(pt.X-last.X)+abs(pt.Y-last.Y) >= 1 {
-			s.pts = append(s.pts, pt)
-		}
-		return
-	}
-	a := s.pts[0]
-	if square {
-		dx, dy := pt.X-a.X, pt.Y-a.Y
-		if s.tool == toolArrow {
-			n := math.Hypot(float64(dx), float64(dy))
-			th := math.Round(math.Atan2(float64(dy), float64(dx))/(math.Pi/4)) * (math.Pi / 4)
-			pt = ui.Point{X: a.X + float32(n*math.Cos(th)), Y: a.Y + float32(n*math.Sin(th))}
-		} else {
-			d := max(abs(dx), abs(dy))
-			pt = ui.Point{X: a.X + copySign(d, dx), Y: a.Y + copySign(d, dy)}
-		}
-	}
-	s.pts[1] = pt
-}
-
-func copySign(v, sign float32) float32 { return float32(math.Copysign(float64(v), float64(sign))) }
 
 // dragTo takes the grab to pt. The edges it moves snap, unless Option
 // is held or session snap is toggled off. While Space is held during
@@ -780,14 +706,8 @@ func (o *overlay) paint(p *ui.Painter, r ui.Rect) {
 		p.Fill(ui.Rect{Y: sel.Y, W: sel.X, H: sel.H}, dimColor, 0)
 		p.Fill(ui.Rect{X: sel.right(), Y: sel.Y, W: r.W - sel.right(), H: sel.H}, dimColor, 0)
 		if o.has || o.grab >= handleMove { // not over a new selection
-			p.Clip(sel.ui(), 0, func() {
-				for _, s := range o.shapes {
-					drawShape(p, s, 0, 0, &o.mosaic)
-				}
-				if o.drawing != nil {
-					drawShape(p, o.drawing, 0, 0, &o.mosaic)
-				}
-			})
+			o.annotationCanvas.bounds = sel
+			o.Paint(p, 0, 0)
 			if s := o.editing; s != nil {
 				box := ui.Rect{X: s.pts[0].X - 4, Y: s.pts[0].Y - 2, W: max(80, o.sel.right()-s.pts[0].X-4) + 8, H: s.size*1.4 + 4}
 				p.StrokeDashed(box, ui.RGBA(255, 255, 255, 0.8), 2, 1)
@@ -978,19 +898,16 @@ func (o *overlay) hintBarText() string {
 }
 
 func (o *overlay) toolbarRect(winW, winH float32) (rect, bool) {
-	if !o.has || o.grab != handleNone || o.drawing != nil || o.ocrOnly {
+	layout, ok := o.layoutToolbar(winW, winH)
+	if !ok {
 		return rect{}, false
 	}
-	mainW := rowWidth(len(toolKeys)+1+3+2, 3, tbButton) + 22 + tbGap
-	mainH := float32(tbButton + 2*tbPad)
-	subW := rowWidth(len(sizes[toolRect])+len(palette), 1, tbSwatch)
-	subH := float32(tbSwatch + 2*tbPad)
-	w, h := mainW, mainH
-	if o.tool != toolNone {
-		w, h = max(mainW, subW), mainH+tbRowGap+subH
+	r := layout.main
+	if options := layout.options(o.activeTool()); !options.empty() {
+		r.W = max(r.W, options.W)
+		r.H = options.bottom() - r.Y
 	}
-	x, y := toolbarAt(o.sel, w, h, winW, winH)
-	return rect{X: x, Y: y, W: w, H: h}, true
+	return r, true
 }
 
 func (o *overlay) hintBarRect(barW, barH, winW, winH float32) (ui.Rect, bool) {
@@ -1072,30 +989,65 @@ func rowWidth(n, seps int, b float32) float32 {
 	return 2*tbPad + float32(n)*b + float32(seps) + float32(n+seps-1)*tbGap
 }
 
-func (o *overlay) toolbar(c *ui.Context, winW, winH float32) {
-	t := c.Theme()
-	actions := []struct {
-		key  string
-		icon *ui.SVG
-		tip  string
-		act  action
-	}{
-		{"ocr", iconOCR, "识别文字 (⌘O)", actOCR},
-		{"pin", iconPin, "贴到屏幕上 (⌘T)", actPin},
-		{"save", iconSave, "快存 (⌘S)", actQuickSave},
-	}
-	mainW := rowWidth(len(toolKeys)+1+len(actions)+2, 3, tbButton) + 22 + tbGap
-	mainH := float32(tbButton + 2*tbPad)
-	subW := rowWidth(len(sizes[toolRect])+len(palette), 1, tbSwatch)
-	subH := float32(tbSwatch + 2*tbPad)
-	w, h := mainW, mainH
-	if o.tool != toolNone {
-		w, h = max(mainW, subW), mainH+tbRowGap+subH
-	}
-	x, y := toolbarAt(o.sel, w, h, winW, winH)
+var toolbarActions = []struct {
+	key  string
+	icon *ui.SVG
+	tip  string
+	act  action
+}{
+	{"ocr", iconOCR, "识别文字 (⌘O)", actOCR},
+	{"pin", iconPin, "贴到屏幕上 (⌘T)", actPin},
+	{"save", iconSave, "快存 (⌘S)", actQuickSave},
+}
 
-	bar := func(key string, x, y, w, h float32, children func()) {
-		ui.Row(c.Key(key)).Absolute().Left(x).Top(y).Size(w, h).Padding(tbPad).Gap(tbGap).
+const (
+	tbSaveArrow = 22
+	tbOptionsH  = tbSwatch + 2*tbPad
+)
+
+type toolbarLayout struct {
+	main        rect
+	buttonWidth float32
+}
+
+func (o *overlay) layoutToolbar(winW, winH float32) (toolbarLayout, bool) {
+	if !o.has || o.grab != handleNone || o.busy() || o.ocrOnly {
+		return toolbarLayout{}, false
+	}
+	// Undo, redo and clear always occupy three slots, followed by the
+	// actions (including quick save), the save arrow, cancel and copy.
+	n := len(toolKeys) + 3 + len(toolbarActions) + 2
+	const extra = tbSaveArrow + tbGap
+	buttonWidth := clamp((winW-8-rowWidth(n, 3, 0)-extra)/float32(n), 1, tbButton)
+	mainW := rowWidth(n, 3, buttonWidth) + extra
+	mainH := float32(tbButton + 2*tbPad)
+	// Anchor the main row for both heights so toggling tools never shifts
+	// the buttons. Only the rows actually visible enter hint avoidance.
+	x, y := toolbarAt(o.sel, mainW, mainH+tbRowGap+tbOptionsH, winW, winH)
+	return toolbarLayout{main: rect{x, y, mainW, mainH}, buttonWidth: buttonWidth}, true
+}
+
+// Resolve after button clicks in the same frame so the option row matches
+// the active tool, including when a selected shape is cleared.
+func (layout toolbarLayout) options(kind tool) rect {
+	levels, ok := sizes[kind]
+	if !ok {
+		return rect{}
+	}
+	w := rowWidth(len(levels)+len(palette), 1, tbSwatch)
+	switch kind {
+	case toolText:
+		w += 82 + tbGap
+	case toolMosaic, toolBlur:
+		w = 360
+	}
+	return rect{layout.main.X, layout.main.bottom() + tbRowGap, w, tbOptionsH}
+}
+
+func (o *overlay) toolbar(c *ui.Context, layout toolbarLayout) {
+	t := c.Theme()
+	bar := func(key string, r rect, children func()) {
+		ui.Row(c.Key(key)).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).Padding(tbPad).Gap(tbGap).
 			AlignItems(ui.Center).Radius(10).Background(t.Background).
 			Shadow(0, 4, 16, 0, ui.RGBA(0, 0, 0, 0.3)).
 			Cursor(ui.CursorDefault).
@@ -1103,28 +1055,35 @@ func (o *overlay) toolbar(c *ui.Context, winW, winH float32) {
 	}
 	sep := func() { ui.Box(c).Size(1, 20).Background(t.Border) }
 
-	bar("toolbar", x, y, mainW, mainH, func() {
+	bar("toolbar", layout.main, func() {
 		for _, tk := range toolKeys {
-			if o.iconButton(c, tk.name, tk.icon, tk.tip, o.tool == tk.tool, false) {
+			if layout.iconButton(c, tk.name, tk.icon, tk.tip, o.tool == tk.tool, o.redacting) {
+				o.redactNote = ""
 				o.pick(tk.tool)
 			}
 		}
 		sep()
-		if o.iconButton(c, "undo", iconUndo, "撤销 (⌘Z)", false, len(o.shapes) == 0) {
+		if layout.iconButton(c, "undo", iconUndo, "撤销 (⌘Z)", false, o.redacting || !o.stack.canUndo() && o.editing == nil) {
 			o.undo()
 		}
+		if layout.iconButton(c, "redo", iconRedo, "重做 (⌘⇧Z)", false, o.redacting || !o.stack.canRedo() || o.editing != nil) {
+			o.redo()
+		}
+		if layout.iconButton(c, "clear", iconClear, "清空全部", false, o.redacting || len(o.shapes) == 0 && o.editing == nil) {
+			o.clearAll()
+		}
 		sep()
-		for _, it := range actions {
-			if o.iconButton(c, it.key, it.icon, it.tip, false, false) {
+		for _, it := range toolbarActions {
+			if layout.iconButton(c, it.key, it.icon, it.tip, false, o.redacting) {
 				o.finishWith(it.act, it.act == actOCR && c.Modifiers()&ui.Alt != 0)
 			}
 		}
-		more := ui.ButtonBase(c.Key("saveMenu")).Size(22, tbButton).Radius(6).Label("保存选项").Tooltip("另存为、格式与最近目录")
+		more := ui.ButtonBase(c.Key("saveMenu")).Size(tbSaveArrow, tbButton).Disabled(o.redacting).Radius(6).Label("保存选项").Tooltip("另存为、格式与最近目录")
 		if more.Hovered() {
 			more.Background(t.SurfaceHover)
 		}
 		more.Children(func() { ui.Text(c, "▾").FontSize(14) })
-		if more.Clicked() && o.win != nil {
+		if more.Clicked() && !o.redacting && o.win != nil {
 			// Let the current frame finish before entering AppKit's menu loop.
 			go mygo.RunOnMain(func() {
 				if o.done {
@@ -1132,59 +1091,104 @@ func (o *overlay) toolbar(c *ui.Context, winW, winH float32) {
 				}
 				// Temporarily share the menu level so the overlay cannot obscure it.
 				raisePin(o.win)
-				o.saveMenu().PopupAt(o.win, int(x+mainW-2*tbButton-3*tbGap-tbPad-22), int(y+mainH))
+				o.saveMenu().PopupAt(o.win, int(layout.main.right()-2*layout.buttonWidth-3*tbGap-tbPad-tbSaveArrow-1), int(layout.main.bottom()))
 				if !o.done {
 					coverScreen(o.win, o.display.Bounds)
 				}
 			})
 		}
 		sep()
-		if o.iconButton(c, "cancel", iconClose, "取消 (Esc)", false, false) {
+		if layout.iconButton(c, "cancel", iconClose, "取消 (Esc)", false, false) {
 			o.cancel()
 		}
-		if o.iconButton(c, "copy", iconDone, "复制到剪贴板 (↩ 或 ⌘C)", true, false) {
+		if layout.iconButton(c, "copy", iconDone, "复制到剪贴板 (↩ 或 ⌘C)", true, o.redacting) {
 			o.finish(actCopy)
 		}
 	})
-	if o.tool == toolNone {
+	kind := o.activeTool()
+	if options := layout.options(kind); !options.empty() {
+		bar("styles", options, func() { o.renderToolOptions(c, kind) })
+	}
+}
+
+func (o *overlay) renderToolOptions(c *ui.Context, kind tool) {
+	t := c.Theme()
+	if kind == toolMosaic || kind == toolBlur {
+		value := float64(o.strokeWidth)
+		label := "颗粒"
+		if kind == toolBlur {
+			label = "强度"
+		}
+		ui.Text(c, fmt.Sprintf("%s %.0f", label, sizes[kind][o.strokeWidth])).FontSize(12).Width(54)
+		if ui.StepSlider(c.Key("strength"), &value, 0, 2, 1).Width(104).Label(label).Disabled(o.redacting).Changed() {
+			o.style(o.color, int(value), o.capsule)
+		}
+		tip := "一键隐私脱敏"
+		if o.redacting {
+			tip = "正在识别…"
+		} else if o.redactNote != "" {
+			tip = o.redactNote
+		}
+		b := ui.ButtonBase(c.Key("redact")).Size(176, 28).Radius(6).Background(t.SurfaceHover).Label("一键隐私脱敏").Tooltip("仅在本机识别，请在导出前检查遗漏").Disabled(o.redacting)
+		b.Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+				ui.Icon(c, iconRedact).Size(16, 16).TextColor(t.Text)
+				ui.Text(c, tip).FontSize(12)
+			})
+		})
+		if b.Clicked() && !o.redacting {
+			o.startRedaction(kind, o.win.Update)
+		}
 		return
 	}
-	bar("styles", x, y+mainH+tbRowGap, subW, subH, func() {
-		for i, d := range []float32{4, 7, 11} {
-			b := ui.ButtonBase(c.Key(fmt.Sprint("size", i))).Size(tbSwatch, tbSwatch).Radius(6).
-				Tooltip([]string{"细", "中", "粗"}[i]).Label([]string{"细", "中", "粗"}[i])
-			if o.size == i {
-				b.Background(t.SurfacePressed)
-			} else if b.Hovered() {
-				b.Background(t.SurfaceHover)
-			}
-			b.Children(func() { ui.Box(c).Size(d, d).Radius(d / 2).Background(t.Text) })
-			if b.Clicked() {
-				o.size = i
-			}
+	for i, d := range []float32{4, 7, 11} {
+		b := ui.ButtonBase(c.Key(fmt.Sprint("size", i))).Size(tbSwatch, tbSwatch).Radius(6).
+			Tooltip([]string{"细", "中", "粗"}[i]).Label([]string{"细", "中", "粗"}[i])
+		if o.strokeWidth == i {
+			b.Background(t.SurfacePressed)
+		} else if b.Hovered() {
+			b.Background(t.SurfaceHover)
 		}
-		sep()
-		for i, col := range palette {
-			b := ui.ButtonBase(c.Key(fmt.Sprint("color", i))).Size(tbSwatch, tbSwatch).Radius(tbSwatch / 2).
-				Label(fmt.Sprintf("颜色 %d", i+1))
-			if o.color == i {
-				b.Border(2, accent)
-			}
-			b.Children(func() {
-				ui.Box(c).Size(18, 18).Radius(9).Background(col).Border(1, ui.RGBA(128, 128, 128, 0.5))
-			})
-			if b.Clicked() {
-				o.color = i
-			}
+		b.Children(func() { ui.Box(c).Size(d, d).Radius(d / 2).Background(t.Text) })
+		if b.Clicked() {
+			o.style(o.color, i, o.capsule)
 		}
-	})
+	}
+	ui.Box(c).Size(1, 20).Background(t.Border)
+	for i, col := range palette {
+		b := ui.ButtonBase(c.Key(fmt.Sprint("color", i))).Size(tbSwatch, tbSwatch).Radius(tbSwatch / 2).
+			Label(fmt.Sprintf("颜色 %d", i+1))
+		if o.color == i {
+			b.Border(2, accent)
+		}
+		b.Children(func() {
+			ui.Box(c).Size(18, 18).Radius(9).Background(col).Border(1, ui.RGBA(128, 128, 128, 0.5))
+		})
+		if b.Clicked() {
+			o.style(i, o.strokeWidth, o.capsule)
+		}
+	}
+	if kind == toolText {
+		b := ui.ButtonBase(c.Key("capsule")).Size(82, 28).Radius(6).Label("胶囊背景")
+		fg := t.Text
+		if o.capsule {
+			b.Background(accent)
+			fg = ui.RGB(255, 255, 255)
+		} else {
+			b.Background(t.SurfaceHover)
+		}
+		b.Children(func() { ui.Text(c, "胶囊背景").FontSize(12).TextColor(fg) })
+		if b.Clicked() {
+			o.style(o.color, o.strokeWidth, !o.capsule)
+		}
+	}
 }
 
 // iconButton is a button of the toolbar showing an icon; on is the chosen
 // tool, or the main action.
-func (o *overlay) iconButton(c *ui.Context, key string, icon *ui.SVG, tip string, on, disabled bool) bool {
+func (layout toolbarLayout) iconButton(c *ui.Context, key string, icon *ui.SVG, tip string, on, disabled bool) bool {
 	t := c.Theme()
-	b := ui.ButtonBase(c.Key(key)).Size(tbButton, tbButton).Radius(7).Tooltip(tip).Label(tip).Disabled(disabled)
+	b := ui.ButtonBase(c.Key(key)).Size(layout.buttonWidth, tbButton).Radius(7).Tooltip(tip).Label(tip).Disabled(disabled)
 	fg := t.Text
 	switch {
 	case on:
@@ -1195,7 +1199,7 @@ func (o *overlay) iconButton(c *ui.Context, key string, icon *ui.SVG, tip string
 	case b.Hovered():
 		b.Background(t.SurfaceHover)
 	}
-	b.Children(func() { ui.Icon(c, icon).Size(18, 18).TextColor(fg) })
+	b.Children(func() { d := min(18, layout.buttonWidth); ui.Icon(c, icon).Size(d, d).TextColor(fg) })
 	return b.Clicked() && !disabled
 }
 
@@ -1230,6 +1234,9 @@ func (o *overlay) finish(act action) {
 }
 
 func (o *overlay) finishWith(act action, invert bool) {
+	if o.redacting {
+		return
+	}
 	o.commitText()
 	// In whole DIPs, so that the image is whole pixels of the screenshot
 	// a DIP and shows in a window of the selection's size unscaled.
@@ -1242,7 +1249,8 @@ func (o *overlay) finishWith(act action, invert bool) {
 		o.a.recordLastSelection(o.display.Bounds, sel)
 	}
 	shot := capture.Crop(o.img, pixels(sel, o.scale, o.img.Bounds().Size()))
-	shot = annotated(shot, sel, o.scale, o.shapes, &o.mosaic)
+	o.annotationCanvas.bounds = sel
+	shot = o.Export(shot, sel)
 	b := o.display.Bounds
 	at := mygo.Rectangle{
 		X:      b.X + int(sel.X),
@@ -1311,4 +1319,40 @@ func (o *overlay) saveMenu() *mygo.Menu {
 		}
 	}
 	return mygo.NewMenu(items)
+}
+
+func (o *overlay) startRedaction(kind tool, update func(func())) {
+	// Keep the crop fixed and avoid exporting unmasked pixels while Vision runs.
+	// Esc and the cancel button still close the overlay.
+	o.redacting = true
+	o.redactNote = ""
+	sel := o.sel
+	level := o.strokeWidth
+	langs := o.a.configSnapshot().OCRLanguages
+	area := pixels(sel, o.scale, o.img.Bounds().Size())
+	img := o.img
+	go func() {
+		data, err := encodePNG(capture.Crop(img, area), png.BestSpeed)
+		var result ocr.Result
+		if err == nil {
+			result, err = o.a.recognizeImage(data, langs...)
+		}
+		update(func() { o.finishRedaction(sel, kind, level, result, err) })
+	}()
+}
+
+func (o *overlay) finishRedaction(sel rect, kind tool, level int, result ocr.Result, err error) {
+	o.redacting = false
+	if o.done || !o.has || o.sel != sel {
+		return
+	}
+	if err != nil {
+		o.redactNote = "识别失败，点击重试"
+		return
+	}
+	if n := o.redact(result, sel, kind, level); n == 0 {
+		o.redactNote = "未发现，请人工检查"
+	} else {
+		o.redactNote = fmt.Sprintf("识别到 %d 处，请检查", n)
+	}
 }

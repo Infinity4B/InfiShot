@@ -3,6 +3,7 @@ package main
 import (
 	"image"
 	"math"
+	"strconv"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -19,6 +20,11 @@ const (
 	toolMarker
 	toolMosaic
 	toolText
+	toolStep
+	toolLine
+	toolSpotlight
+	toolBlur
+	toolEraser
 )
 
 // palette is the colors to draw in.
@@ -34,20 +40,27 @@ var palette = []ui.Color{
 // sizes are the small, medium and large sizes of each tool, in DIPs: the
 // width of strokes, the height of text, the cells of the mosaic.
 var sizes = map[tool][3]float32{
-	toolRect:    {2, 4, 8},
-	toolEllipse: {2, 4, 8},
-	toolArrow:   {2, 4, 8},
-	toolPen:     {2, 4, 8},
-	toolMarker:  {12, 20, 32},
-	toolMosaic:  {6, 10, 16},
-	toolText:    {14, 20, 30},
+	toolLine:      {2, 4, 8},
+	toolStep:      {2, 4, 8},
+	toolSpotlight: {2, 4, 8},
+	toolBlur:      {3, 6, 10},
+	toolRect:      {2, 4, 8},
+	toolEllipse:   {2, 4, 8},
+	toolArrow:     {2, 4, 8},
+	toolPen:       {2, 4, 8},
+	toolMarker:    {12, 20, 32},
+	toolMosaic:    {6, 10, 16},
+	toolText:      {14, 20, 30},
 }
 
 // shape is a mark drawn over the capture, in the overlay's DIPs.
 type shape struct {
-	tool  tool
-	color ui.Color
-	size  float32
+	id, stepNum    int
+	capsule, solid bool
+	blurRadius     float32
+	tool           tool
+	color          ui.Color
+	size           float32
 	// pts are the corners a drag went between for rectangles, ellipses,
 	// arrows and mosaics, the path of the pen and the marker, and the
 	// top left corner of text.
@@ -67,9 +80,9 @@ func (s *shape) visible() bool {
 	switch s.tool {
 	case toolText:
 		return s.text != ""
-	case toolPen, toolMarker:
+	case toolStep, toolPen, toolMarker:
 		return len(s.pts) > 0
-	case toolArrow:
+	case toolArrow, toolLine:
 		a, b := s.pts[0], s.pts[len(s.pts)-1]
 		return math.Hypot(float64(b.X-a.X), float64(b.Y-a.Y)) >= 4
 	}
@@ -158,11 +171,17 @@ func (m *mosaics) region(size float32, r rect, dx, dy float32) (*ui.Bitmap, ui.R
 
 // drawShape draws s, moved by (dx, dy): in the overlay at (0, 0), and in
 // the image of the selection by minus its corner.
-func drawShape(p *ui.Painter, s *shape, dx, dy float32, m *mosaics) {
+func (c *annotationCanvas) drawShape(p *ui.Painter, s *shape, dx, dy float32) {
 	pt := func(q ui.Point) (float32, float32) { return q.X + dx, q.Y + dy }
 	switch s.tool {
 	case toolRect:
 		r := s.box()
+		if s.solid {
+			r.X += dx
+			r.Y += dy
+			p.Fill(r.ui(), s.color, 0)
+			return
+		}
 		r.X += dx
 		r.Y += dy
 		var path ui.Path
@@ -173,6 +192,49 @@ func drawShape(p *ui.Painter, s *shape, dx, dy float32, m *mosaics) {
 		r := s.box()
 		p.StrokePath(ellipse(r.X+dx, r.Y+dy, r.W, r.H), s.size, s.color)
 
+	case toolBlur:
+		radius := s.blurRadius
+		if radius <= 0 {
+			radius = s.size
+		}
+		c.blurs.paint(p, c.img, c.scale, s.box(), radius, dx, dy)
+	case toolSpotlight:
+		b := c.bounds
+		r := s.box().intersect(b)
+		if r.empty() {
+			return
+		}
+		fill := func(x, y, w, h float32) {
+			if w > 0 && h > 0 {
+				p.Fill(ui.Rect{X: x + dx, Y: y + dy, W: w, H: h}, dimColor, 0)
+			}
+		}
+		fill(b.X, b.Y, b.W, r.Y-b.Y)
+		fill(b.X, r.bottom(), b.W, b.bottom()-r.bottom())
+		fill(b.X, r.Y, r.X-b.X, r.H)
+		fill(r.right(), r.Y, b.right()-r.right(), r.H)
+		// Keep the entire outline outside the focus area.
+		frame := r.pad(s.size)
+		frame.X += dx
+		frame.Y += dy
+		p.Stroke(frame.ui(), s.color, 0, s.size)
+	case toolLine:
+		var line ui.Path
+		line.MoveTo(pt(s.pts[0])).LineTo(pt(s.pts[1]))
+		p.StrokePath(&line, s.size, s.color)
+	case toolStep:
+		x, y := pt(s.pts[0])
+		endX, endY := pt(s.pts[len(s.pts)-1])
+		drawArrow(p, x, y, endX, endY, s.size, s.color)
+		radius := s.badgeRadius()
+		p.Fill(ui.Rect{X: x - radius, Y: y - radius, W: 2 * radius, H: 2 * radius}, s.color, radius)
+		label := textSpan(strconv.Itoa(s.stepNum), radius*1.15, contrastInk(s.color))
+		w, h := p.MeasureText(0, label)
+		if w > radius*1.7 {
+			label.Size *= radius * 1.7 / w
+			w, h = p.MeasureText(0, label)
+		}
+		p.RichText(x-w/2, y-h/2, 0, label)
 	case toolArrow:
 		x0, y0 := pt(s.pts[0])
 		x1, y1 := pt(s.pts[len(s.pts)-1])
@@ -197,7 +259,7 @@ func drawShape(p *ui.Painter, s *shape, dx, dy float32, m *mosaics) {
 
 	case toolMosaic:
 		r := s.box()
-		bmp, src, dst := m.region(s.size, r, dx, dy)
+		bmp, src, dst := c.mosaic.region(s.size, r, dx, dy)
 		if bmp == nil {
 			return
 		}
@@ -207,7 +269,14 @@ func drawShape(p *ui.Painter, s *shape, dx, dy float32, m *mosaics) {
 
 	case toolText:
 		x, y := pt(s.pts[0])
-		p.RichText(x, y, 0, textSpan(s.text, s.size, s.color))
+		label := textSpan(s.text, s.size, s.color)
+		if s.capsule {
+			w, h := p.MeasureText(0, label)
+			pad := s.size * 0.45
+			p.Fill(ui.Rect{X: x - pad, Y: y - 2, W: w + 2*pad, H: h + 4}, s.color, (h+4)/2)
+			label.Color = contrastInk(s.color)
+		}
+		p.RichText(x, y, 0, label)
 	}
 }
 
@@ -257,7 +326,28 @@ func drawArrow(p *ui.Painter, x0, y0, x1, y1, width float32, c ui.Color) {
 // at the screenshot's resolution, drawn by MyGo's CPU renderer as the
 // overlay draws them. sel is in whole DIPs and shot is its pixels.
 func annotated(shot *image.RGBA, sel rect, scale float32, shapes []*shape, m *mosaics) *image.RGBA {
-	if len(shapes) == 0 {
+	if m == nil {
+		m = &mosaics{img: shot, scale: scale}
+	}
+	c := newAnnotationCanvas(m.img, scale, sel)
+	c.shapes = shapes
+	c.mosaic = *m
+	out := c.Export(shot, sel)
+	*m = c.mosaic
+	return out
+}
+
+func contrastInk(bg ui.Color) ui.Color {
+	if 299*int(bg.R)+587*int(bg.G)+114*int(bg.B) >= 145000 {
+		return ui.RGB(0, 0, 0)
+	}
+	return ui.RGB(255, 255, 255)
+}
+
+func (s *shape) badgeRadius() float32 { return 10 + s.size }
+
+func (canvas *annotationCanvas) Export(shot *image.RGBA, sel rect) *image.RGBA {
+	if len(canvas.shapes) == 0 {
 		return shot
 	}
 	bmp := ui.NewBitmap(shot)
@@ -265,10 +355,10 @@ func annotated(shot *image.RGBA, sel rect, scale float32, shapes []*shape, m *mo
 	out := ui.Render(func(c *ui.Context) {
 		ui.Box(c).Absolute().Top(0).Left(0).Size(sel.W, sel.H).Draw(func(p *ui.Painter, r ui.Rect) {
 			p.Image(bmp, r, ui.FillBox)
-			for _, s := range shapes {
-				drawShape(p, s, -sel.X, -sel.Y, m)
+			for _, s := range canvas.shapes {
+				canvas.drawShape(p, s, -sel.X, -sel.Y)
 			}
 		})
-	}, w, h, scale)
+	}, w, h, canvas.scale)
 	return out
 }
